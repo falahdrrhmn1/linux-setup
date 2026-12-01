@@ -166,6 +166,10 @@ linux-setup/
 │   ├── uninstall.sh
 │   ├── rename-window
 │   └── xfwm4-4.20-window-titles.patch
+├── terminal-font/             # Tilix pakai Comic Sans MS versi monospace
+│   ├── install.sh             # unduh corefonts, buat "Comic Sans MS Mono", pasang
+│   ├── make-mono.py           # samakan lebar huruf (butuh python3-fonttools)
+│   └── font-terminal          # font-terminal default|comic [ukuran]|hapus|status
 └── system/
     └── fnlock.service
 ```

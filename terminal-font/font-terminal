@@ -1,0 +1,29 @@
+#!/bin/sh
+# Atur font terminal Tilix (profil default).
+#   font-terminal default   -> kembali ke bawaan Tilix (Monospace 12, jarak normal)
+#   font-terminal comic     -> Comic Sans MS Mono 14
+#   font-terminal hapus     -> default + hapus semua font Comic yang ditambahkan
+#   font-terminal status    -> tampilkan setelan sekarang
+set -e
+P=$(gsettings get com.gexperts.Tilix.ProfilesList default | tr -d "'")
+K=/com/gexperts/Tilix/profiles/$P/font
+F=$HOME/.local/share/fonts
+
+case "$1" in
+  default)
+    dconf reset "$K"
+    echo "Font Tilix kembali ke bawaan: $(gsettings get com.gexperts.Tilix.Profile:/com/gexperts/Tilix/profiles/$P/ font)" ;;
+  comic)
+    fc-list | grep -q "Comic Sans MS Mono" || { echo "Font Comic Sans MS Mono tidak ada di $F/comic-sans/mono" >&2; exit 1; }
+    dconf write "$K" "'Comic Sans MS Mono ${2:-14}'"
+    echo "Font Tilix: Comic Sans MS Mono ${2:-14}" ;;
+  hapus)
+    dconf reset "$K"
+    rm -rf "$F/comic-sans" "$F/comic-mono"
+    fc-cache -f "$F" >/dev/null 2>&1 || true
+    echo "Font Tilix kembali ke bawaan dan font Comic tambahan dihapus." ;;
+  status|"")
+    echo "Profil : $P"
+    echo "Font   : $(dconf read "$K" || true) (kosong = bawaan Monospace 12)" ;;
+  *) sed -n '2,6p' "$0"; exit 1 ;;
+esac
