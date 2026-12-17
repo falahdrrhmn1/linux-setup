@@ -1,6 +1,6 @@
 #!/bin/sh
 # Kursor ala macOS Tahoe (hitam) untuk XFCE, tanpa sudo.
-#   setup-cursor.sh          pasang + aktifkan
+#   setup-cursor.sh [ukuran] pasang + aktifkan (bawaan 30, ukuran bebas)
 #   setup-cursor.sh default  kembali ke Adwaita
 # Sumber: https://github.com/vinceliuice/MacTahoe-icon-theme (GPL-3.0)
 set -eu
@@ -17,6 +17,7 @@ aktifkan() {
 
 if [ "${1:-}" = default ]; then aktifkan Adwaita 0; exit 0; fi
 
+UKURAN=${1:-30}
 if [ ! -d "$DEST" ]; then
     T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
     git init -q "$T"
@@ -31,10 +32,11 @@ if [ ! -d "$DEST" ]; then
     echo "Inherits=Adwaita" >> "$DEST.new/index.theme"   # cadangan bentuk yang tak ada
     mv "$DEST.new" "$DEST"
 fi
+python3 "$(dirname "$0")/tambah-ukuran.py" "$DEST/cursors" "$UKURAN"
 # libXcursor Debian hanya mencari di ~/.icons dan /usr/share/icons
 mkdir -p "$HOME/.icons"
 ln -sfn "$DEST" "$HOME/.icons/$NAME"
 # bolak-balik supaya aplikasi GTK memuat ulang walau nilainya sudah sama
 xfconf-query -c xsettings -p /Gtk/CursorThemeName -n -t string -s Adwaita
 sleep 1
-aktifkan "$NAME" 32
+aktifkan "$NAME" "$UKURAN"
