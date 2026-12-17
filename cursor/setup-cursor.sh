@@ -11,6 +11,8 @@ DEST="${XDG_DATA_HOME:-$HOME/.local/share}/icons/$NAME"
 aktifkan() {
     xfconf-query -c xsettings -p /Gtk/CursorThemeName -n -t string -s "$1"
     xfconf-query -c xsettings -p /Gtk/CursorThemeSize -n -t int -s "$2"
+    sleep 1
+    python3 "$(dirname "$0")/segarkan-kursor.py"   # aplikasi yang sedang terbuka ikut berubah
 }
 
 if [ "${1:-}" = default ]; then aktifkan Adwaita 0; exit 0; fi
@@ -29,4 +31,10 @@ if [ ! -d "$DEST" ]; then
     echo "Inherits=Adwaita" >> "$DEST.new/index.theme"   # cadangan bentuk yang tak ada
     mv "$DEST.new" "$DEST"
 fi
+# libXcursor Debian hanya mencari di ~/.icons dan /usr/share/icons
+mkdir -p "$HOME/.icons"
+ln -sfn "$DEST" "$HOME/.icons/$NAME"
+# bolak-balik supaya aplikasi GTK memuat ulang walau nilainya sudah sama
+xfconf-query -c xsettings -p /Gtk/CursorThemeName -n -t string -s Adwaita
+sleep 1
 aktifkan "$NAME" 24
