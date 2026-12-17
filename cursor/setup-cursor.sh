@@ -37,4 +37,4 @@ ln -sfn "$DEST" "$HOME/.icons/$NAME"
 # bolak-balik supaya aplikasi GTK memuat ulang walau nilainya sudah sama
 xfconf-query -c xsettings -p /Gtk/CursorThemeName -n -t string -s Adwaita
 sleep 1
-aktifkan "$NAME" 24
+aktifkan "$NAME" 32
