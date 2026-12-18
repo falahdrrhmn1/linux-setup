@@ -1,10 +1,42 @@
 #!/bin/sh
 # Jalankan Compiz (wobbly + magic lamp) menggantikan xfwm4.
 # Kalau Compiz tidak terpasang: tidak melakukan apa-apa (xfwm4 tetap dipakai).
-# Kalau Compiz berhenti/crash: xfwm4 otomatis dipulihkan.
-command -v compiz >/dev/null 2>&1 || exit 0
-pgrep -x compiz >/dev/null 2>&1 && exit 0
-(
-  compiz --replace ccp > "$HOME/.cache/compiz-coba.log" 2>&1
-  xfwm4 --replace > /dev/null 2>&1 &
-) > /dev/null 2>&1 &
+# Kalau Compiz crash: dinyalakan lagi otomatis. Crash ke-3 dalam 60 detik,
+# atau Compiz dihentikan dengan sengaja: xfwm4 dipulihkan.
+if [ "$1" != --awasi ]; then
+  command -v compiz >/dev/null 2>&1 || exit 0
+  pgrep -x compiz >/dev/null 2>&1 && exit 0
+  "$0" --awasi > /dev/null 2>&1 &
+  exit 0
+fi
+
+log="$HOME/.cache/compiz-coba.log"
+shim="$HOME/.cache/compiz-coba.d"
+KODE_CRASH=75
+
+# Saat crash, compiz 0.8 meng-exec "xfwm4 --replace" lewat PATH (launchFallbackWM),
+# sehingga prosesnya tidak pernah terlihat selesai. Perantara ini mengubahnya menjadi
+# kode keluar. Pemanggil lain (bukan compiz yang diawasi) tetap mendapat xfwm4 asli.
+mkdir -p "$shim"
+cat > "$shim/xfwm4" <<'SHIM'
+#!/bin/sh
+[ "$PPID" = "$COMPIZ_COBA_PID" ] && exit 75
+exec /usr/bin/xfwm4 "$@"
+SHIM
+chmod 755 "$shim/xfwm4"
+
+t1=0 t2=0   # waktu dua crash terakhir
+while :; do
+  COMPIZ_COBA_PID=$$ PATH="$shim:$PATH" compiz --replace ccp > "$log" 2>&1
+  kode=$?
+  # Layar sudah tutup (logout/shutdown): selesai.
+  xprop -root _NET_SUPPORTING_WM_CHECK >/dev/null 2>&1 || exit 0
+  # Keluar normal (dihentikan atau digantikan WM lain): bukan crash.
+  [ "$kode" -eq 0 ] && break
+  kini=$(date +%s)
+  { echo "=== $(date '+%F %T') compiz berhenti, kode $kode (crash=$KODE_CRASH)"; tail -n 20 "$log"; } >> "$log.crash"
+  [ $((kini - t1)) -lt 60 ] && break
+  t1=$t2 t2=$kini
+  sleep 1
+done
+exec /usr/bin/xfwm4 --replace
