@@ -74,6 +74,9 @@ Setelah selesai, semua fitur langsung aktif dan otomatis jalan setiap login/rest
   semua program setelah login ulang) + pref `apz.allow_zooming` dan
   `apz.gtk.touchpad_pinch.enabled` di setiap profil. Tanpa variabel itu Firefox di X11
   tidak menerima pinch.
+- **Mode daya**: `mode-daya penuh|hemat|ganti|status` (TLP). Penuh = tanpa batas, hemat = hemat baterai;
+  pilihan tetap berlaku setelah restart. Pasang: `system/mode-daya` → `/usr/local/bin/` (755),
+  `system/96-ac-performa.conf` → `/etc/tlp.d/`.
 - **Fn lock**: service `fnlock` (enabled) supaya `F2`/`F3` tetap tombol volume.
 - **XFCE**: zoom desktop dimatikan, hotkey volume, natural scrolling, kecepatan scroll
   touchpad (`ScrollPixelDistance`), dan `vblank_mode=glx` di xfwm4 (scroll lebih responsif).
@@ -171,7 +174,9 @@ linux-setup/
 │   ├── make-mono.py           # samakan lebar huruf (butuh python3-fonttools)
 │   └── font-terminal          # font-terminal default|comic [ukuran]|hapus|status
 └── system/
-    └── fnlock.service
+    ├── fnlock.service
+    ├── mode-daya             # pindah mode daya penuh/hemat
+    └── 96-ac-performa.conf   # nilai TLP untuk kedua mode
 ```
 
 Lisensi MIT.

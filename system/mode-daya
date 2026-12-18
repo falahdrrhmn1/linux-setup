@@ -1,0 +1,37 @@
+#!/bin/sh
+# Pindah mode daya laptop: mode-daya [penuh|hemat|ganti|status]
+#   penuh = tanpa batas (nilai _ON_AC di /etc/tlp.d), walau sedang pakai baterai
+#   hemat = hemat baterai (nilai _ON_BAT), walau sedang dicas
+# Pilihan disimpan di /etc/tlp.d/99-mode.conf, jadi tetap berlaku setelah restart.
+KONF=/etc/tlp.d/99-mode.conf
+PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+kini() { if grep -qs '^TLP_DEFAULT_MODE=BAT' "$KONF"; then echo hemat; else echo penuh; fi; }
+
+case "$1" in
+  penuh|hemat|ganti) ;;
+  ''|status)
+    cd /sys/devices/system/cpu || exit 1
+    echo "mode: $(kini)"
+    echo "turbo mati: $(cat intel_pstate/no_turbo), batas CPU: $(cat intel_pstate/max_perf_pct)%, EPP: $(cat cpu0/cpufreq/energy_performance_preference)"
+    echo "profil: $(cat /sys/firmware/acpi/platform_profile), GPU maks: $(cat /sys/class/drm/card*/gt_max_freq_mhz) MHz"
+    exit 0 ;;
+  *) echo "Pakai: mode-daya [penuh|hemat|ganti|status]" >&2; exit 2 ;;
+esac
+
+[ "$(id -u)" -eq 0 ] || exec sudo -n "$0" "$@"
+exec 9> /run/lock/mode-daya.lock
+flock 9
+
+baru=$1
+if [ "$baru" = ganti ]; then
+  if [ "$(kini)" = hemat ]; then baru=penuh; else baru=hemat; fi
+fi
+if [ "$baru" = hemat ]; then m=BAT; else m=AC; fi
+
+# Nama sementara tanpa akhiran .conf supaya tidak ikut dibaca TLP.
+umask 022
+printf '# Ditulis oleh mode-daya\nTLP_DEFAULT_MODE=%s\nTLP_PERSISTENT_DEFAULT=1\n' "$m" > "$KONF.new" &&
+  mv "$KONF.new" "$KONF" || exit 1
+tlp start 9>&- > /dev/null || exit 1
+echo "mode: $baru"
