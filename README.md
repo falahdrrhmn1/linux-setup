@@ -74,6 +74,8 @@ Setelah selesai, semua fitur langsung aktif dan otomatis jalan setiap login/rest
   semua program setelah login ulang) + pref `apz.allow_zooming` dan
   `apz.gtk.touchpad_pinch.enabled` di setiap profil. Tanpa variabel itu Firefox di X11
   tidak menerima pinch.
+- **Folder selalu di Nemo**: `file-manager/install.sh` memasang `fm1-nemo`, penjaga nama D-Bus
+  `org.freedesktop.FileManager1` supaya folder tidak terbuka di Thunar. Thunar tetap dipakai untuk ikon aplikasi.
 - **Mode daya**: `mode-daya penuh|hemat|ganti|status` (TLP). Penuh = tanpa batas, hemat = hemat baterai;
   charger dicabut → hemat, dicolok → penuh, pilihan manual berlaku di antaranya. Pasang: `system/mode-daya` → `/usr/local/bin/` (755),
   `system/96-ac-performa.conf` → `/etc/tlp.d/`, `system/mode-daya-charger.service` →
@@ -174,6 +176,7 @@ linux-setup/
 │   ├── install.sh             # unduh corefonts, buat "Comic Sans MS Mono", pasang
 │   ├── make-mono.py           # samakan lebar huruf (butuh python3-fonttools)
 │   └── font-terminal          # font-terminal default|comic [ukuran]|hapus|status
+├── file-manager/             # fm1-nemo: folder selalu dibuka Nemo
 └── system/
     ├── fnlock.service
     ├── mode-daya-charger.service, 86-mode-daya.rules   # mode ikut charger

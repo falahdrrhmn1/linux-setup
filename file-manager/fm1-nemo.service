@@ -1,0 +1,15 @@
+[Unit]
+Description=Folder selalu dibuka Nemo (memegang org.freedesktop.FileManager1 sebelum Thunar)
+After=dbus.socket
+Wants=dbus.socket
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStart=%h/.local/bin/fm1-nemo
+Restart=always
+RestartSec=2
+TimeoutStartSec=5
+
+[Install]
+WantedBy=default.target
