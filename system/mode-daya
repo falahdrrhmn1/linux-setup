@@ -2,14 +2,17 @@
 # Pindah mode daya laptop: mode-daya [penuh|hemat|ganti|status]
 #   penuh = tanpa batas (nilai _ON_AC di /etc/tlp.d), walau sedang pakai baterai
 #   hemat = hemat baterai (nilai _ON_BAT), walau sedang dicas
+# Charger dicabut -> hemat, dicolok -> penuh (mode-daya-charger.service); di antaranya pilihan manual berlaku.
 # Pilihan disimpan di /etc/tlp.d/99-mode.conf, jadi tetap berlaku setelah restart.
 KONF=/etc/tlp.d/99-mode.conf
+AC=/sys/class/power_supply/ADP1/online
+TERAKHIR=/var/lib/mode-daya.charger   # keadaan charger yang terakhir ditangani
 PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 kini() { if grep -qs '^TLP_DEFAULT_MODE=BAT' "$KONF"; then echo hemat; else echo penuh; fi; }
 
 case "$1" in
-  penuh|hemat|ganti) ;;
+  penuh|hemat|ganti|charger) ;;
   ''|status)
     cd /sys/devices/system/cpu || exit 1
     echo "mode: $(kini)"
@@ -23,15 +26,23 @@ esac
 exec 9> /run/lock/mode-daya.lock
 flock 9
 
-baru=$1
-if [ "$baru" = ganti ]; then
-  if [ "$(kini)" = hemat ]; then baru=penuh; else baru=hemat; fi
-fi
-if [ "$baru" = hemat ]; then m=BAT; else m=AC; fi
+terapkan() {
+  if [ "$1" = hemat ]; then m=BAT; else m=AC; fi
+  # Nama sementara tanpa akhiran .conf supaya tidak ikut dibaca TLP.
+  umask 022
+  printf '# Ditulis oleh mode-daya\nTLP_DEFAULT_MODE=%s\nTLP_PERSISTENT_DEFAULT=1\n' "$m" > "$KONF.new" &&
+    mv "$KONF.new" "$KONF" || return 1
+  tlp start 9>&- > /dev/null || return 1
+  echo "mode: $1"
+}
 
-# Nama sementara tanpa akhiran .conf supaya tidak ikut dibaca TLP.
-umask 022
-printf '# Ditulis oleh mode-daya\nTLP_DEFAULT_MODE=%s\nTLP_PERSISTENT_DEFAULT=1\n' "$m" > "$KONF.new" &&
-  mv "$KONF.new" "$KONF" || exit 1
-tlp start 9>&- > /dev/null || exit 1
-echo "mode: $baru"
+case "$1" in
+  charger)
+    # Ulangi sampai cocok: charger bisa berubah lagi selagi TLP bekerja.
+    while ada=$(cat "$AC") && [ "$ada" != "$(cat "$TERAKHIR" 2>/dev/null)" ]; do
+      if [ "$ada" = 1 ]; then terapkan penuh; else terapkan hemat; fi || exit 1
+      echo "$ada" > "$TERAKHIR"
+    done ;;
+  ganti) if [ "$(kini)" = hemat ]; then terapkan penuh; else terapkan hemat; fi ;;
+  *) terapkan "$1" ;;
+esac

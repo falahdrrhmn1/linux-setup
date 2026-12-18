@@ -1,0 +1,11 @@
+[Unit]
+Description=Mode daya mengikuti charger (dicabut: hemat, dicolok: penuh)
+After=tlp.service suspend.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/mode-daya charger
+
+[Install]
+WantedBy=multi-user.target suspend.target
