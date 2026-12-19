@@ -78,6 +78,11 @@ Setelah selesai, semua fitur langsung aktif dan otomatis jalan setiap login/rest
   `org.freedesktop.FileManager1` supaya folder tidak terbuka di Thunar. Thunar tetap dipakai untuk ikon aplikasi.
 - **Blur lebih kuat**: `compiz/blur` adalah plugin `blur` compiz 0.8.18 dengan Gaussian sungguhan (sigma 12 px, bawaan ±2,7 px).
   Pasang: `make -C compiz/blur install`, lalu login ulang. Batal: `make -C compiz/blur uninstall`.
+- **OSD volume & kecerahan**: `touchpad/touchtamer-c` (versi C yang dipakai sekarang; gestur, NumPad, OSD untuk tombol Fn).
+  Pasang: `make`, lalu `sudo install -m755 touchtamer /usr/local/bin/`. Popup lama XFCE dimatikan lewat xfconf:
+  `xfconf-query -c xfce4-power-manager -p /xfce4-power-manager/show-brightness-popup -n -t bool -s false`.
+- **Menu sistem panel**: `panel/sysmenu` (Wi-Fi, Bluetooth, volume, Battery Saver). Tile Bluetooth butuh
+  `sudo systemctl enable --now bluetooth`.
 - **Mode daya**: `mode-daya penuh|hemat|ganti|status` (TLP). Penuh = tanpa batas, hemat = hemat baterai;
   charger dicabut → hemat, dicolok → penuh, pilihan manual berlaku di antaranya. Pasang: `system/mode-daya` → `/usr/local/bin/` (755),
   `system/96-ac-performa.conf` → `/etc/tlp.d/`, `system/mode-daya-charger.service` →
