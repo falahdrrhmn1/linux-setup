@@ -1486,8 +1486,8 @@ static void on_net_settings (GtkButton *b, App *a) { popup_close (a); spawn ("nm
 #define BT_SCAN_S 30
 #define BT_AGENT "/org/xfce/sysmenu/agent"
 
-typedef struct { char *path, *name; const char *icon; gboolean connected, paired; int battery; } BtDev;
-typedef struct { App *a; char *path; gboolean wait, done; int tries, polls; } BtOp;
+typedef struct { char *path, *name; const char *icon; gboolean connected, paired, input; int battery; } BtDev;
+typedef struct { App *a; char *path; gboolean wait, done, pairing, input, full; int tries, polls; } BtOp;
 
 static void bt_fetch (App *a);
 static void bt_check (BtOp *op);
@@ -1692,6 +1692,8 @@ bt_connected (GObject *src, GAsyncResult *res, gpointer ud)
     if (ok && !op->a->dead) { op->done = TRUE; op->wait = TRUE; op->polls = 0; bt_check (op); return; }
     /* right after pairing the earbuds often connect by themselves or are still busy */
     if (!op->a->dead && ++op->tries < 3) { g_timeout_add (1500, bt_connect_again, op); return; }
+    if (!op->a->dead && !op->full)                 /* do not leave a half-open link behind */
+        bt_call (op->a, op->path, "org.bluez.Device1", "Disconnect", NULL, -1, NULL, NULL);
     bt_op_end (op, "Couldn't connect. Is the device on and nearby?");
 }
 
@@ -1702,9 +1704,18 @@ bt_is_hid (const char *uuid)
     return !g_ascii_strncasecmp (uuid, "00001124-", 9) || !g_ascii_strncasecmp (uuid, "00001812-", 9);
 }
 
-/* Anyone can call a device "TWS". One that does not show up as an input device but
- * offers keyboard services gets audio only and is never trusted, so it can neither
- * type here now nor reconnect by itself later. */
+static void
+bt_set_trusted (App *a, const char *path, gboolean on)
+{
+    bt_call (a, path, "org.freedesktop.DBus.Properties", "Set",
+             g_variant_new ("(ssv)", "org.bluez.Device1", "Trusted", g_variant_new_boolean (on)), -1, NULL, NULL);
+}
+
+/* Anyone can call a device "TWS", so keyboard services are only accepted from a device
+ * the user saw and clicked as an input device. Everything else fails closed: until the
+ * complete service list is known it gets audio only and is not trusted (an untrusted
+ * device cannot reconnect or open services by itself); if keyboard services turn up
+ * after a full connection, it is disconnected. */
 static void
 bt_checked (GObject *src, GAsyncResult *res, gpointer ud)
 {
@@ -1717,16 +1728,17 @@ bt_checked (GObject *src, GAsyncResult *res, gpointer ud)
         return;
     }
     GVariant *d = g_variant_get_child_value (v, 0);
-    gboolean hid = FALSE, any = FALSE, resolved = FALSE;
+    gboolean hid = FALSE, any = FALSE, resolved = FALSE, trusted = FALSE;
     const char *ic = NULL, *u;
     GVariantIter *it = NULL;
     g_variant_lookup (d, "ServicesResolved", "b", &resolved);
+    g_variant_lookup (d, "Trusted", "b", &trusted);
     g_variant_lookup (d, "Icon", "&s", &ic);
     if (g_variant_lookup (d, "UUIDs", "as", &it)) {
         while (g_variant_iter_next (it, "&s", &u)) { any = TRUE; hid |= bt_is_hid (u); }
         g_variant_iter_free (it);
     }
-    gboolean input = ic && g_str_has_prefix (ic, "input-");
+    gboolean input = op->input && ic && g_str_has_prefix (ic, "input-");
     g_variant_unref (d);
     g_variant_unref (v);
 
@@ -1735,18 +1747,36 @@ bt_checked (GObject *src, GAsyncResult *res, gpointer ud)
         return;
     }
     op->wait = FALSE;
-    gboolean safe = any && (!hid || input);
+    gboolean fake = hid && !input;
     if (op->done) {
-        if (safe)                                  /* may reconnect by itself next time */
-            bt_call (a, op->path, "org.freedesktop.DBus.Properties", "Set",
-                     g_variant_new ("(ssv)", "org.bluez.Device1", "Trusted", g_variant_new_boolean (TRUE)), -1, NULL, NULL);
-        bt_op_end (op, hid && !input ? "Connected for audio only: it also claims to be a keyboard" : "");
-    } else if (safe) {
+        const char *msg = "";
+        if (fake) {
+            bt_set_trusted (a, op->path, FALSE);
+            if (op->full) {
+                bt_call (a, op->path, "org.bluez.Device1", "Disconnect", NULL, -1, NULL, NULL);
+                msg = "Disconnected: this device also claims to be a keyboard";
+            } else {
+                bt_call (a, op->path, "org.bluez.Device1", "DisconnectProfile",
+                         g_variant_new ("(s)", "00001124-0000-1000-8000-00805f9b34fb"), -1, NULL, NULL);
+                bt_call (a, op->path, "org.bluez.Device1", "DisconnectProfile",
+                         g_variant_new ("(s)", "00001812-0000-1000-8000-00805f9b34fb"), -1, NULL, NULL);
+                msg = "Connected for audio only: it also claims to be a keyboard";
+            }
+        } else if (resolved && any) {
+            bt_set_trusted (a, op->path, TRUE);    /* may reconnect by itself next time */
+        }
+        bt_op_end (op, msg);
+        return;
+    }
+    if (fake && trusted) bt_set_trusted (a, op->path, FALSE);
+    /* the list is complete right after pairing; later, "trusted" records that it was checked */
+    gboolean known = any && (op->pairing ? resolved : trusted);
+    op->full = !fake && (known || input);
+    if (op->full)
         bt_call (a, op->path, "org.bluez.Device1", "Connect", NULL, 40000, bt_connected, op);
-    } else {
+    else
         bt_call (a, op->path, "org.bluez.Device1", "ConnectProfile",
                  g_variant_new ("(s)", "0000110b-0000-1000-8000-00805f9b34fb"), 40000, bt_connected, op);
-    }
 }
 
 static void
@@ -1789,11 +1819,13 @@ on_bt_device (GtkButton *b, App *a)
     op->a = a;
     app_ref (a);
     op->path = g_strdup (path);
+    op->input = GPOINTER_TO_INT (g_object_get_data (G_OBJECT (b), "input"));   /* as the user saw it */
     a->bt_busy = g_strdup (path);
     if (GPOINTER_TO_INT (g_object_get_data (G_OBJECT (b), "paired"))) {
         bt_say (a, "Connecting…");
         bt_check (op);
     } else {
+        op->pairing = TRUE;
         bt_say (a, "Pairing…");
         bt_agent_on (a);
         bt_call (a, path, "org.bluez.Device1", "Pair", NULL, 60000, bt_paired, op);
@@ -1879,6 +1911,7 @@ bt_fill (App *a, GPtrArray *devs)
         g_object_set_data_full (G_OBJECT (b), "path", g_strdup (d->path), g_free);
         g_object_set_data (G_OBJECT (b), "connected", GINT_TO_POINTER (d->connected));
         g_object_set_data (G_OBJECT (b), "paired", GINT_TO_POINTER (d->paired));
+        g_object_set_data (G_OBJECT (b), "input", GINT_TO_POINTER (d->input));
         g_signal_connect (b, "clicked", G_CALLBACK (on_bt_device), a);
         gtk_box_pack_start (GTK_BOX (line), b, TRUE, TRUE, 0);
         if (d->paired) {
@@ -1933,6 +1966,7 @@ bt_fetched (GObject *src, GAsyncResult *res, gpointer ud)
                     e->path = g_strdup (path);
                     e->name = g_strdup (alias ? alias : name ? name : "?");
                     e->icon = bt_dev_icon (ic);
+                    e->input = g_str_has_prefix (e->icon, "input-");
                     e->connected = con;
                     e->paired = pair;
                     e->battery = bat && g_variant_lookup (bat, "Percentage", "y", &pct) ? pct : -1;
