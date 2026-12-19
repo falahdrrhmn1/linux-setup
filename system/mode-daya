@@ -3,6 +3,7 @@
 #   penuh = tanpa batas (nilai _ON_AC di /etc/tlp.d), walau sedang pakai baterai
 #   hemat = hemat baterai (nilai _ON_BAT), walau sedang dicas
 # Charger dicabut -> hemat, dicolok -> penuh (mode-daya-charger.service); di antaranya pilihan manual berlaku.
+#   sesi  = utamakan desktop + aplikasi (Firefox dll.) di atas program terminal/latar; dipanggil saat login.
 # Pilihan disimpan di /etc/tlp.d/99-mode.conf, jadi tetap berlaku setelah restart.
 KONF=/etc/tlp.d/99-mode.conf
 AC=/sys/class/power_supply/ADP1/online
@@ -12,7 +13,7 @@ PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 kini() { if grep -qs '^TLP_DEFAULT_MODE=BAT' "$KONF"; then echo hemat; else echo penuh; fi; }
 
 case "$1" in
-  penuh|hemat|ganti|charger) ;;
+  penuh|hemat|ganti|charger|sesi) ;;
   ''|status)
     cd /sys/devices/system/cpu || exit 1
     echo "mode: $(kini)"
@@ -23,6 +24,21 @@ case "$1" in
 esac
 
 [ "$(id -u)" -eq 0 ] || exec sudo -n "$0" "$@"
+
+if [ "$1" = sesi ]; then
+  # Hanya --runtime: hilang saat restart, jadi tidak mungkin mengganggu login.
+  # MemoryLow = RAM sesi ini diambil paling akhir, bukan batas.
+  for s in $(loginctl list-sessions --no-legend | awk '{print $1}'); do
+    [ "$(loginctl show-session "$s" -p Type --value)" = x11 ] || continue
+    [ "$(loginctl show-session "$s" -p Class --value)" = user ] || continue
+    u=$(loginctl show-session "$s" -p User --value)
+    systemctl set-property --runtime user.slice MemoryLow=3500M
+    systemctl set-property --runtime "user-$u.slice" MemoryLow=3500M
+    systemctl set-property --runtime "session-$s.scope" CPUWeight=400 MemoryLow=3G && echo "sesi $s diutamakan"
+  done
+  exit 0
+fi
+
 exec 9> /run/lock/mode-daya.lock
 flock 9
 

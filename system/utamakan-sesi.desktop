@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Utamakan desktop dan aplikasi
+Comment=Prioritas CPU dan RAM untuk sesi desktop (mode-daya sesi)
+Exec=/usr/local/bin/mode-daya sesi
+Terminal=false
+NoDisplay=true
