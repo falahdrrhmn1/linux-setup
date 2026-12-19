@@ -115,6 +115,7 @@ static void popup_close (App *a);
 static void sync_popup (App *a);
 static void bt_adapter_changed (App *a);
 static void bt_list_stop (App *a);
+static void bt_audit (App *a);
 static void on_bt_guard (GDBusConnection *c, const char *sender, const char *path, const char *iface,
                          const char *sig, GVariant *par, gpointer ud);
 static void update_indicators (App *a);
@@ -861,6 +862,7 @@ on_bt_added (GDBusConnection *c, const char *sender, const char *path, const cha
     const char *obj = NULL;
     g_variant_get_child (par, 0, "&o", &obj);
     if (!g_strcmp0 (obj, "/org/bluez/hci0")) bt_load (ud);
+    else if (obj && g_str_has_prefix (obj, "/org/bluez/hci0/dev_") && !strchr (obj + 20, '/')) bt_audit (ud);
 }
 
 static void
@@ -897,6 +899,7 @@ bt_ready (GObject *src, GAsyncResult *res, gpointer ud)
                                                                  "PropertiesChanged", NULL, "org.bluez.Device1",
                                                                  G_DBUS_SIGNAL_FLAGS_NONE, on_bt_guard, a, NULL);
         }
+        bt_audit (a);
         sync_popup (a);
         g_signal_connect (a->bt, "g-properties-changed", G_CALLBACK (on_bt_props), a);
         g_signal_connect_swapped (a->bt, "notify::g-name-owner", G_CALLBACK (sync_popup), a);
@@ -1724,6 +1727,52 @@ bt_cut_off (App *a, const char *path)
     bt_call (a, path, "org.bluez.Device1", "Disconnect", NULL, -1, NULL, NULL);
 }
 
+/* Input devices the user approved by clicking them as such, one "dev_XX_.." per line.
+ * Kept on our side: name, icon and service list all come from the device itself. */
+static char *
+bt_allow_file (void)
+{
+    return g_build_filename (g_get_user_config_dir (), "sysmenu", "bluetooth-input", NULL);
+}
+
+static gboolean
+bt_allowed (const char *path)
+{
+    char *f = bt_allow_file (), *txt = NULL;
+    gboolean yes = FALSE;
+    const char *id = strrchr (path, '/');
+    if (id && g_file_get_contents (f, &txt, NULL, NULL)) {
+        char **l = g_strsplit (txt, "\n", -1);
+        yes = g_strv_contains ((const char *const *) l, id + 1);
+        g_strfreev (l);
+    }
+    g_free (txt);
+    g_free (f);
+    return yes;
+}
+
+static void
+bt_allow (const char *path, gboolean on)
+{
+    const char *id = strrchr (path, '/');
+    if (!id || bt_allowed (path) == on) return;
+    char *f = bt_allow_file (), *dir = g_path_get_dirname (f), *txt = NULL;
+    GString *out = g_string_new (NULL);
+    if (g_file_get_contents (f, &txt, NULL, NULL)) {
+        char **l = g_strsplit (txt, "\n", -1);
+        for (int i = 0; l[i]; i++)
+            if (*l[i] && strcmp (l[i], id + 1)) g_string_append_printf (out, "%s\n", l[i]);
+        g_strfreev (l);
+    }
+    if (on) g_string_append_printf (out, "%s\n", id + 1);
+    g_mkdir_with_parents (dir, 0700);
+    g_file_set_contents (f, out->str, -1, NULL);
+    g_string_free (out, TRUE);
+    g_free (txt);
+    g_free (dir);
+    g_free (f);
+}
+
 static void
 bt_drop_hid (App *a, const char *path)
 {
@@ -1765,12 +1814,13 @@ bt_checked (GObject *src, GAsyncResult *res, gpointer ud)
     g_variant_unref (d);
     g_variant_unref (v);
 
-    if (op->wait && !resolved && ++op->polls < (op->done ? 33 : 12)) {    /* service list still arriving */
+    /* also when it only turned into an input device after the click */
+    gboolean fake = !input && (hid || (ic && g_str_has_prefix (ic, "input-")));
+    if (!fake && op->wait && !resolved && ++op->polls < (op->done ? 33 : 12)) {    /* service list still arriving */
         g_timeout_add (300, bt_connect_again, op);
         return;
     }
     op->wait = FALSE;
-    gboolean fake = hid && !input;
     if (op->done) {
         const char *msg = "";
         if (fake) {
@@ -1798,6 +1848,7 @@ bt_checked (GObject *src, GAsyncResult *res, gpointer ud)
     /* the list is complete right after pairing; later, "trusted" records that it was checked */
     gboolean known = any && (op->pairing ? resolved : trusted);
     op->full = !fake && (known || input);
+    if (input) bt_allow (op->path, TRUE);
     if (op->full)
         bt_call (a, op->path, "org.bluez.Device1", "Connect", NULL, 40000, bt_connected, op);
     else
@@ -1812,57 +1863,68 @@ bt_check (BtOp *op)
              g_variant_new ("(s)", "org.bluez.Device1"), 5000, bt_checked, op);
 }
 
-/* Guard: a trusted device reconnects without us, so watch for one that turns into a
- * keyboard later. Costs nothing while idle: BlueZ only signals real changes. */
+/* Guard: a trusted device reconnects without us. Any trusted device with keyboard
+ * services that the user never approved as input is cut off: checked when we start or
+ * the adapter appears, and whenever a device connects or changes what it claims to be. */
 static void
-bt_guarded (GObject *src, GAsyncResult *res, gpointer ud)
+bt_guard_one (App *a, const char *path, GVariant *d)
 {
-    BtOp *op = ud;
+    gboolean trusted = FALSE, hid = FALSE;
+    const char *u;
+    GVariantIter *it = NULL;
+    g_variant_lookup (d, "Trusted", "b", &trusted);
+    if (!trusted) return;                          /* cannot open input services */
+    if (g_variant_lookup (d, "UUIDs", "as", &it)) {
+        while (g_variant_iter_next (it, "&s", &u)) hid |= bt_is_hid (u);
+        g_variant_iter_free (it);
+    }
+    if (!hid || bt_allowed (path)) return;
+    bt_cut_off (a, path);
+    bt_say (a, "Disconnected: a device also claimed to be a keyboard");
+}
+
+static void
+bt_audited (GObject *src, GAsyncResult *res, gpointer ud)
+{
+    App *a = ud;
     GVariant *v = g_dbus_connection_call_finish (G_DBUS_CONNECTION (src), res, NULL);
-    if (v && !op->a->dead) {
-        GVariant *d = g_variant_get_child_value (v, 0);
-        const char *ic = NULL;
-        gboolean trusted = FALSE;
-        g_variant_lookup (d, "Trusted", "b", &trusted);
-        g_variant_lookup (d, "Icon", "&s", &ic);
-        /* op->input: the icon itself just turned into an input device */
-        if (trusted && (op->input || !ic || !g_str_has_prefix (ic, "input-"))) {
-            bt_cut_off (op->a, op->path);
-            bt_say (op->a, "Disconnected: this device also claims to be a keyboard");
+    if (v && !a->dead) {
+        GVariantIter *objs = NULL;
+        const char *path;
+        GVariant *ifs;
+        g_variant_get (v, "(a{oa{sa{sv}}})", &objs);
+        while (g_variant_iter_next (objs, "{&o@a{sa{sv}}}", &path, &ifs)) {
+            GVariant *d = g_variant_lookup_value (ifs, "org.bluez.Device1", G_VARIANT_TYPE_VARDICT);
+            if (d) { bt_guard_one (a, path, d); g_variant_unref (d); }
+            g_variant_unref (ifs);
         }
-        g_variant_unref (d);
+        g_variant_iter_free (objs);
     }
     if (v) g_variant_unref (v);
-    app_unref (op->a);
-    g_free (op->path);
-    g_free (op);
+    app_unref (a);
+}
+
+static void
+bt_audit (App *a)
+{
+    if (!a->bt_conn) return;
+    app_ref (a);
+    bt_call (a, "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", NULL, 5000, bt_audited, a);
 }
 
 static void
 on_bt_guard (GDBusConnection *c, const char *sender, const char *path, const char *iface,
              const char *sig, GVariant *par, gpointer ud)
 {
-    App *a = ud;
     GVariant *ch = NULL;
-    GVariantIter *it = NULL;
-    const char *u, *ic = NULL;
-    gboolean hid = FALSE;
-    if (!g_strcmp0 (path, a->bt_busy)) return;     /* bt_checked () is on it */
+    gboolean con = FALSE;
     g_variant_get_child (par, 1, "@a{sv}", &ch);
-    if (g_variant_lookup (ch, "UUIDs", "as", &it)) {
-        while (g_variant_iter_next (it, "&s", &u)) hid |= bt_is_hid (u);
-        g_variant_iter_free (it);
-    }
-    gboolean input = g_variant_lookup (ch, "Icon", "&s", &ic) && g_str_has_prefix (ic, "input-");
+    GVariant *u = g_variant_lookup_value (ch, "UUIDs", NULL), *t = g_variant_lookup_value (ch, "Trusted", NULL);
+    g_variant_lookup (ch, "Connected", "b", &con);
+    if (u || t || con) bt_audit (ud);              /* not for signal strength, battery, ... */
+    if (u) g_variant_unref (u);
+    if (t) g_variant_unref (t);
     g_variant_unref (ch);
-    if (!hid && !input) return;
-    BtOp *op = g_new0 (BtOp, 1);
-    op->a = a;
-    app_ref (a);
-    op->path = g_strdup (path);
-    op->input = input;
-    bt_call (a, path, "org.freedesktop.DBus.Properties", "GetAll",
-             g_variant_new ("(s)", "org.bluez.Device1"), 5000, bt_guarded, op);
 }
 
 static void
@@ -1915,6 +1977,7 @@ static void
 on_bt_forget (GtkButton *b, App *a)
 {
     if (!a->bt_conn || a->bt_busy) return;
+    bt_allow (g_object_get_data (G_OBJECT (b), "path"), FALSE);
     bt_call (a, "/org/bluez/hci0", "org.bluez.Adapter1", "RemoveDevice",
              g_variant_new ("(o)", g_object_get_data (G_OBJECT (b), "path")), -1, NULL, NULL);
 }
