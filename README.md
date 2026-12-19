@@ -83,6 +83,8 @@ Setelah selesai, semua fitur langsung aktif dan otomatis jalan setiap login/rest
   `xfconf-query -c xfce4-power-manager -p /xfce4-power-manager/show-brightness-popup -n -t bool -s false`.
 - **Menu sistem panel**: `panel/sysmenu` (Wi-Fi, Bluetooth, volume, Battery Saver). Tile Bluetooth butuh
   `sudo systemctl enable --now bluetooth`.
+- **TWS/headset Bluetooth**: `sudo apt install pulseaudio-module-bluetooth`, salin `system/50-bluetooth.pa` ke
+  `/etc/pulse/default.pa.d/`. Pasangkan lewat menu sistem panel: panah di tile Bluetooth.
 - **Mode daya**: `mode-daya penuh|hemat|ganti|status` (TLP). Penuh = tanpa batas, hemat = hemat baterai;
   charger dicabut → hemat, dicolok → penuh, pilihan manual berlaku di antaranya. Pasang: `system/mode-daya` → `/usr/local/bin/` (755),
   `system/96-ac-performa.conf` → `/etc/tlp.d/`, `system/mode-daya-charger.service` →

@@ -45,6 +45,10 @@ typedef struct {
     GDBusConnection *bt_conn;
     guint bt_sub, bt_on_id;
     int bt_tries;
+    GtkWidget *bt_rev, *bt_list, *bt_status;
+    guint bt_sig_id, bt_refresh_id, bt_scan_id, bt_agent_id;
+    gboolean bt_scanning, bt_want_scan;
+    char *bt_busy;                    /* device being paired / connected */
     GtkWidget *t_wifi, *t_bt, *t_dnd, *t_air, *t_mode;
     GtkWidget *wifi_rev, *net_list, *net_status, *pw_box, *user_entry, *pw_entry;
     NMAccessPoint *pending_ap;
@@ -109,6 +113,8 @@ typedef struct {
 
 static void popup_close (App *a);
 static void sync_popup (App *a);
+static void bt_adapter_changed (App *a);
+static void bt_list_stop (App *a);
 static void update_indicators (App *a);
 static void fill_networks (App *a);
 
@@ -858,6 +864,7 @@ on_bt_added (GDBusConnection *c, const char *sender, const char *path, const cha
 static void
 on_bt_props (GDBusProxy *p, GVariant *changed, GStrv inval, App *a)
 {
+    bt_adapter_changed (a);
     if (a->popup && gtk_widget_get_visible (a->popup)) sync_popup (a);
 }
 
@@ -1084,6 +1091,7 @@ static void popup_place_later (App *a);
 static void
 on_power (GtkButton *b, App *a)
 {
+    bt_list_stop (a);
     gtk_revealer_set_reveal_child (GTK_REVEALER (a->wifi_rev), FALSE);
     reset_confirm (a);
     gtk_revealer_set_reveal_child (GTK_REVEALER (a->power_rev),
@@ -1455,6 +1463,7 @@ static void
 on_wifi_arrow (GtkButton *b, App *a)
 {
     gtk_revealer_set_reveal_child (GTK_REVEALER (a->power_rev), FALSE);
+    bt_list_stop (a);
     gboolean show = !gtk_revealer_get_reveal_child (GTK_REVEALER (a->wifi_rev));
     gtk_revealer_set_reveal_child (GTK_REVEALER (a->wifi_rev), show);
     if (show && a->wifi) {
@@ -1470,6 +1479,455 @@ on_wifi_arrow (GtkButton *b, App *a)
 static void on_net_settings (GtkButton *b, App *a) { popup_close (a); spawn ("nm-connection-editor"); }
 
 /* ------------------------------------------------------------------ popup: build */
+/* ------------------------------------------------------------------ Bluetooth devices
+ * Live only while the list is open: one signal subscription, discovery for at most
+ * BT_SCAN_S seconds. The pairing agent exists only while we pair a device the user
+ * clicked, so nobody else can pair with this machine through it. */
+#define BT_SCAN_S 30
+#define BT_AGENT "/org/xfce/sysmenu/agent"
+
+typedef struct { char *path, *name; const char *icon; gboolean connected, paired; int battery; } BtDev;
+typedef struct { App *a; char *path; gboolean pairing; int tries; } BtOp;
+
+static void bt_fetch (App *a);
+static void bt_connect (BtOp *op);
+
+static gboolean
+bt_list_open (App *a)
+{
+    return a->popup && gtk_widget_get_visible (a->popup) && a->bt_rev &&
+           gtk_revealer_get_reveal_child (GTK_REVEALER (a->bt_rev));
+}
+
+static void
+bt_say (App *a, const char *txt)
+{
+    if (a->popup && a->bt_status) gtk_label_set_text (GTK_LABEL (a->bt_status), txt);
+}
+
+static void
+bt_call (App *a, const char *path, const char *iface, const char *method, GVariant *par,
+         int timeout, GAsyncReadyCallback cb, gpointer ud)
+{
+    g_dbus_connection_call (a->bt_conn, "org.bluez", path, iface, method, par, NULL,
+                            G_DBUS_CALL_FLAGS_NONE, timeout, NULL, cb, ud);
+}
+
+static void
+bt_scan_stop (App *a)
+{
+    a->bt_want_scan = FALSE;
+    if (a->bt_scan_id) { g_source_remove (a->bt_scan_id); a->bt_scan_id = 0; }
+    if (!a->bt_scanning) return;
+    a->bt_scanning = FALSE;
+    if (a->bt_conn) bt_call (a, "/org/bluez/hci0", "org.bluez.Adapter1", "StopDiscovery", NULL, -1, NULL, NULL);
+}
+
+static gboolean
+bt_scan_timeout (gpointer ud)
+{
+    App *a = ud;
+    a->bt_scan_id = 0;
+    bt_scan_stop (a);
+    if (!a->bt_busy) bt_say (a, "");
+    return G_SOURCE_REMOVE;
+}
+
+/* Scans now, or as soon as the adapter reports it is powered (see on_bt_props). */
+static void
+bt_scan_start (App *a)
+{
+    if (!a->bt_conn || a->bt_scanning || a->bt_busy) return;
+    if (!bt_powered (a)) { a->bt_want_scan = TRUE; bt_say (a, "Turning on…"); return; }
+    a->bt_want_scan = FALSE;
+    a->bt_scanning = TRUE;
+    bt_call (a, "/org/bluez/hci0", "org.bluez.Adapter1", "StartDiscovery", NULL, -1, NULL, NULL);
+    a->bt_scan_id = g_timeout_add_seconds (BT_SCAN_S, bt_scan_timeout, a);
+    bt_say (a, "Searching… put the device in pairing mode");
+}
+
+static gboolean
+bt_refresh_cb (gpointer ud)
+{
+    App *a = ud;
+    a->bt_refresh_id = 0;
+    bt_fetch (a);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+on_bt_signal (GDBusConnection *c, const char *sender, const char *path, const char *iface,
+              const char *sig, GVariant *par, gpointer ud)
+{
+    App *a = ud;
+    if (!a->bt_refresh_id) a->bt_refresh_id = g_timeout_add (300, bt_refresh_cb, a);
+}
+
+static void
+bt_list_stop (App *a)
+{
+    bt_scan_stop (a);
+    if (a->bt_refresh_id) { g_source_remove (a->bt_refresh_id); a->bt_refresh_id = 0; }
+    if (a->bt_sig_id && a->bt_conn) g_dbus_connection_signal_unsubscribe (a->bt_conn, a->bt_sig_id);
+    a->bt_sig_id = 0;
+    if (a->popup && a->bt_rev) gtk_revealer_set_reveal_child (GTK_REVEALER (a->bt_rev), FALSE);
+}
+
+/* The adapter was switched on/off (or came back) while the list is open. */
+static void
+bt_adapter_changed (App *a)
+{
+    if (!bt_list_open (a)) return;
+    if (!bt_powered (a)) {
+        if (a->bt_scan_id) { g_source_remove (a->bt_scan_id); a->bt_scan_id = 0; }
+        a->bt_scanning = FALSE;
+        if (!a->bt_want_scan) bt_say (a, "Bluetooth is off");
+    } else if (a->bt_want_scan) {
+        bt_scan_start (a);
+    } else if (!strcmp (gtk_label_get_text (GTK_LABEL (a->bt_status)), "Bluetooth is off")) {
+        bt_say (a, "");
+    }
+    if (!a->bt_refresh_id) a->bt_refresh_id = g_timeout_add (300, bt_refresh_cb, a);
+}
+
+/* ---- pairing agent ---- */
+static const char bt_agent_xml[] =
+    "<node><interface name='org.bluez.Agent1'>"
+    "<method name='Release'/><method name='Cancel'/>"
+    "<method name='RequestPinCode'><arg type='o' direction='in'/><arg type='s' direction='out'/></method>"
+    "<method name='DisplayPinCode'><arg type='o' direction='in'/><arg type='s' direction='in'/></method>"
+    "<method name='RequestPasskey'><arg type='o' direction='in'/><arg type='u' direction='out'/></method>"
+    "<method name='DisplayPasskey'><arg type='o' direction='in'/><arg type='u' direction='in'/><arg type='q' direction='in'/></method>"
+    "<method name='RequestConfirmation'><arg type='o' direction='in'/><arg type='u' direction='in'/></method>"
+    "<method name='RequestAuthorization'><arg type='o' direction='in'/></method>"
+    "<method name='AuthorizeService'><arg type='o' direction='in'/><arg type='s' direction='in'/></method>"
+    "</interface></node>";
+
+static void
+bt_agent_call (GDBusConnection *c, const char *sender, const char *path, const char *iface,
+               const char *method, GVariant *par, GDBusMethodInvocation *inv, gpointer ud)
+{
+    App *a = ud;
+    const char *dev = NULL;
+    if (g_variant_n_children (par) > 0) g_variant_get_child (par, 0, "&o", &dev);
+    if (dev && g_strcmp0 (dev, a->bt_busy)) {      /* not the device the user clicked */
+        g_dbus_method_invocation_return_dbus_error (inv, "org.bluez.Error.Rejected", "Not requested");
+        return;
+    }
+    if (!strcmp (method, "RequestPinCode"))        /* old headsets: fixed PIN */
+        g_dbus_method_invocation_return_value (inv, g_variant_new ("(s)", "0000"));
+    else if (!strcmp (method, "RequestPasskey"))
+        g_dbus_method_invocation_return_dbus_error (inv, "org.bluez.Error.Rejected", "No keyboard entry");
+    else
+        g_dbus_method_invocation_return_value (inv, NULL);
+}
+
+static void
+bt_agent_off (App *a)
+{
+    if (!a->bt_agent_id) return;
+    if (a->bt_conn) {
+        bt_call (a, "/org/bluez", "org.bluez.AgentManager1", "UnregisterAgent",
+                 g_variant_new ("(o)", BT_AGENT), -1, NULL, NULL);
+        g_dbus_connection_unregister_object (a->bt_conn, a->bt_agent_id);
+    }
+    a->bt_agent_id = 0;
+}
+
+static void
+bt_agent_on (App *a)
+{
+    static const GDBusInterfaceVTable vt = { bt_agent_call, NULL, NULL, { 0 } };
+    if (a->bt_agent_id) return;
+    GDBusNodeInfo *n = g_dbus_node_info_new_for_xml (bt_agent_xml, NULL);
+    a->bt_agent_id = g_dbus_connection_register_object (a->bt_conn, BT_AGENT, n->interfaces[0], &vt, a, NULL, NULL);
+    g_dbus_node_info_unref (n);
+    bt_call (a, "/org/bluez", "org.bluez.AgentManager1", "RegisterAgent",
+             g_variant_new ("(os)", BT_AGENT, "NoInputNoOutput"), -1, NULL, NULL);
+}
+
+/* ---- connect / pair one device ---- */
+static void
+bt_op_end (BtOp *op, const char *msg)
+{
+    App *a = op->a;
+    if (!a->dead) {
+        bt_agent_off (a);
+        g_clear_pointer (&a->bt_busy, g_free);
+        bt_say (a, msg);
+        if (bt_list_open (a)) bt_fetch (a);
+    }
+    app_unref (a);
+    g_free (op->path);
+    g_free (op);
+}
+
+static gboolean
+bt_connect_again (gpointer ud)
+{
+    BtOp *op = ud;
+    if (op->a->dead) bt_op_end (op, "");
+    else bt_connect (op);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+bt_connected (GObject *src, GAsyncResult *res, gpointer ud)
+{
+    BtOp *op = ud;
+    GError *err = NULL;
+    GVariant *v = g_dbus_connection_call_finish (G_DBUS_CONNECTION (src), res, &err);
+    if (v) g_variant_unref (v);
+    char *e = err ? g_dbus_error_get_remote_error (err) : NULL;
+    gboolean ok = !err || !g_strcmp0 (e, "org.bluez.Error.AlreadyConnected");
+    g_free (e);
+    g_clear_error (&err);
+    if (ok) { bt_op_end (op, ""); return; }
+    /* right after pairing the earbuds often connect by themselves or are still busy */
+    if (!op->a->dead && ++op->tries < 3) { g_timeout_add (1500, bt_connect_again, op); return; }
+    bt_op_end (op, "Couldn't connect. Is the device on and nearby?");
+}
+
+static void
+bt_connect (BtOp *op)
+{
+    bt_call (op->a, op->path, "org.bluez.Device1", "Connect", NULL, 40000, bt_connected, op);
+}
+
+static void
+bt_paired (GObject *src, GAsyncResult *res, gpointer ud)
+{
+    BtOp *op = ud;
+    App *a = op->a;
+    GError *err = NULL;
+    GVariant *v = g_dbus_connection_call_finish (G_DBUS_CONNECTION (src), res, &err);
+    if (v) g_variant_unref (v);
+    char *e = err ? g_dbus_error_get_remote_error (err) : NULL;
+    gboolean ok = !err || !g_strcmp0 (e, "org.bluez.Error.AlreadyExists");
+    g_free (e);
+    g_clear_error (&err);
+    if (a->dead) { bt_op_end (op, ""); return; }
+    if (!ok) { bt_op_end (op, "Pairing failed. Put the device in pairing mode and try again"); return; }
+    /* trusted: it may reconnect by itself next time it is switched on */
+    bt_call (a, op->path, "org.freedesktop.DBus.Properties", "Set",
+             g_variant_new ("(ssv)", "org.bluez.Device1", "Trusted", g_variant_new_boolean (TRUE)), -1, NULL, NULL);
+    bt_say (a, "Connecting…");
+    bt_connect (op);
+}
+
+static void
+on_bt_device (GtkButton *b, App *a)
+{
+    const char *path = g_object_get_data (G_OBJECT (b), "path");
+    if (!a->bt_conn || a->bt_busy) return;
+    if (GPOINTER_TO_INT (g_object_get_data (G_OBJECT (b), "connected"))) {
+        bt_call (a, path, "org.bluez.Device1", "Disconnect", NULL, -1, NULL, NULL);
+        return;
+    }
+    bt_scan_stop (a);                              /* searching makes connecting slow and flaky */
+    BtOp *op = g_new0 (BtOp, 1);
+    op->a = a;
+    app_ref (a);
+    op->path = g_strdup (path);
+    a->bt_busy = g_strdup (path);
+    if (GPOINTER_TO_INT (g_object_get_data (G_OBJECT (b), "paired"))) {
+        bt_say (a, "Connecting…");
+        bt_connect (op);
+    } else {
+        bt_say (a, "Pairing…");
+        bt_agent_on (a);
+        bt_call (a, path, "org.bluez.Device1", "Pair", NULL, 60000, bt_paired, op);
+    }
+}
+
+static void
+on_bt_forget (GtkButton *b, App *a)
+{
+    if (!a->bt_conn || a->bt_busy) return;
+    bt_call (a, "/org/bluez/hci0", "org.bluez.Adapter1", "RemoveDevice",
+             g_variant_new ("(o)", g_object_get_data (G_OBJECT (b), "path")), -1, NULL, NULL);
+}
+
+/* ---- list ---- */
+static void
+bt_dev_free (gpointer p)
+{
+    BtDev *d = p;
+    g_free (d->path);
+    g_free (d->name);
+    g_free (d);
+}
+
+static int
+bt_dev_cmp (gconstpointer x, gconstpointer y)
+{
+    const BtDev *p = *(BtDev *const *) x, *q = *(BtDev *const *) y;
+    if (p->connected != q->connected) return q->connected - p->connected;
+    if (p->paired != q->paired) return q->paired - p->paired;
+    int r = g_utf8_collate (p->name, q->name);
+    return r ? r : strcmp (p->path, q->path);
+}
+
+static const char *
+bt_dev_icon (const char *s)
+{
+    if (!s) return "bluetooth-active-symbolic";
+    if (g_str_has_prefix (s, "audio")) return "audio-headphones-symbolic";
+    if (!strcmp (s, "phone")) return "phone-symbolic";
+    if (!strcmp (s, "computer")) return "computer-symbolic";
+    if (!strcmp (s, "input-mouse")) return "input-mouse-symbolic";
+    if (!strcmp (s, "input-keyboard")) return "input-keyboard-symbolic";
+    if (!strcmp (s, "input-gaming")) return "input-gaming-symbolic";
+    return "bluetooth-active-symbolic";
+}
+
+static void
+bt_fill (App *a, GPtrArray *devs)
+{
+    GList *kids = gtk_container_get_children (GTK_CONTAINER (a->bt_list));
+    for (GList *l = kids; l; l = l->next) gtk_widget_destroy (l->data);
+    g_list_free (kids);
+    for (guint i = 0; i < devs->len && i < 25; i++) {
+        BtDev *d = g_ptr_array_index (devs, i);
+        GtkWidget *line = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
+        GtkWidget *b = gtk_button_new ();
+        GtkWidget *row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
+        gtk_box_pack_start (GTK_BOX (row), icon (d->icon, 16), FALSE, FALSE, 0);
+        GtkWidget *l = gtk_label_new (d->name);
+        gtk_label_set_xalign (GTK_LABEL (l), 0);
+        gtk_label_set_ellipsize (GTK_LABEL (l), PANGO_ELLIPSIZE_END);
+        gtk_box_pack_start (GTK_BOX (row), l, TRUE, TRUE, 0);
+        if (d->connected) {
+            gtk_box_pack_end (GTK_BOX (row), icon ("object-select-symbolic", 16), FALSE, FALSE, 0);
+            if (d->battery >= 0) {
+                char *t = g_strdup_printf ("%d%%", d->battery);
+                GtkWidget *p = gtk_label_new (t);
+                add_class (p, "sm-dim");
+                gtk_box_pack_end (GTK_BOX (row), p, FALSE, FALSE, 0);
+                g_free (t);
+            }
+        }
+        gtk_container_add (GTK_CONTAINER (b), row);
+        gtk_widget_set_tooltip_text (b, d->connected ? "Disconnect" : d->paired ? "Connect" : "Pair and connect");
+        g_object_set_data_full (G_OBJECT (b), "path", g_strdup (d->path), g_free);
+        g_object_set_data (G_OBJECT (b), "connected", GINT_TO_POINTER (d->connected));
+        g_object_set_data (G_OBJECT (b), "paired", GINT_TO_POINTER (d->paired));
+        g_signal_connect (b, "clicked", G_CALLBACK (on_bt_device), a);
+        gtk_box_pack_start (GTK_BOX (line), b, TRUE, TRUE, 0);
+        if (d->paired) {
+            GtkWidget *f = gtk_button_new ();
+            gtk_container_add (GTK_CONTAINER (f), icon ("user-trash-symbolic", 16));
+            gtk_widget_set_tooltip_text (f, "Forget this device");
+            g_object_set_data_full (G_OBJECT (f), "path", g_strdup (d->path), g_free);
+            g_signal_connect (f, "clicked", G_CALLBACK (on_bt_forget), a);
+            gtk_box_pack_end (GTK_BOX (line), f, FALSE, FALSE, 0);
+        }
+        gtk_container_add (GTK_CONTAINER (a->bt_list), line);
+    }
+    if (!devs->len) {
+        GtkWidget *l = gtk_label_new ("No devices yet");
+        add_class (l, "sm-dim");
+        gtk_container_add (GTK_CONTAINER (a->bt_list), l);
+    }
+    gtk_widget_show_all (a->bt_list);
+    relayout_later (a);
+}
+
+static void
+bt_fetched (GObject *src, GAsyncResult *res, gpointer ud)
+{
+    App *a = ud;
+    GVariant *v = g_dbus_connection_call_finish (G_DBUS_CONNECTION (src), res, NULL);
+    if (a->dead || !bt_list_open (a)) {
+        if (v) g_variant_unref (v);
+        app_unref (a);
+        return;
+    }
+    GPtrArray *devs = g_ptr_array_new_with_free_func (bt_dev_free);
+    GVariantIter *objs = NULL;
+    const char *path;
+    GVariant *ifs;
+    if (v) {
+        g_variant_get (v, "(a{oa{sa{sv}}})", &objs);
+        while (g_variant_iter_next (objs, "{&o@a{sa{sv}}}", &path, &ifs)) {
+            GVariant *d = g_variant_lookup_value (ifs, "org.bluez.Device1", G_VARIANT_TYPE_VARDICT);
+            GVariant *bat = g_variant_lookup_value (ifs, "org.bluez.Battery1", G_VARIANT_TYPE_VARDICT);
+            if (d) {
+                gboolean con = FALSE, pair = FALSE;
+                const char *name = NULL, *alias = NULL, *ic = NULL;
+                guchar pct = 0;
+                g_variant_lookup (d, "Connected", "b", &con);
+                g_variant_lookup (d, "Paired", "b", &pair);
+                g_variant_lookup (d, "Name", "&s", &name);
+                g_variant_lookup (d, "Alias", "&s", &alias);
+                g_variant_lookup (d, "Icon", "&s", &ic);
+                if (name || pair) {                /* nameless strangers are noise */
+                    BtDev *e = g_new0 (BtDev, 1);
+                    e->path = g_strdup (path);
+                    e->name = g_strdup (alias ? alias : name ? name : "?");
+                    e->icon = bt_dev_icon (ic);
+                    e->connected = con;
+                    e->paired = pair;
+                    e->battery = bat && g_variant_lookup (bat, "Percentage", "y", &pct) ? pct : -1;
+                    g_ptr_array_add (devs, e);
+                }
+                g_variant_unref (d);
+            }
+            if (bat) g_variant_unref (bat);
+            g_variant_unref (ifs);
+        }
+        g_variant_iter_free (objs);
+        g_variant_unref (v);
+    }
+    g_ptr_array_sort (devs, bt_dev_cmp);
+
+    /* Rebuild only when something visible changed: signal strength updates arrive all
+     * the time and must not destroy the row under the pointer in mid-click. */
+    GString *key = g_string_new (NULL);
+    for (guint i = 0; i < devs->len; i++) {
+        BtDev *d = g_ptr_array_index (devs, i);
+        g_string_append_printf (key, "%s|%s|%s|%d%d|%d\n", d->path, d->name, d->icon, d->connected, d->paired, d->battery);
+    }
+    if (g_strcmp0 (key->str, g_object_get_data (G_OBJECT (a->bt_list), "key"))) {
+        bt_fill (a, devs);
+        g_object_set_data_full (G_OBJECT (a->bt_list), "key", g_strdup (key->str), g_free);
+    }
+    g_string_free (key, TRUE);
+    g_ptr_array_unref (devs);
+    app_unref (a);
+}
+
+static void
+bt_fetch (App *a)
+{
+    if (!a->bt_conn || !bt_list_open (a)) return;
+    app_ref (a);
+    bt_call (a, "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", NULL, 5000, bt_fetched, a);
+}
+
+static void
+on_bt_rescan (GtkButton *b, App *a)
+{
+    bt_scan_start (a);
+}
+
+static void
+on_bt_arrow (GtkButton *b, App *a)
+{
+    if (bt_list_open (a)) { bt_list_stop (a); relayout_later (a); return; }
+    gtk_revealer_set_reveal_child (GTK_REVEALER (a->power_rev), FALSE);
+    gtk_revealer_set_reveal_child (GTK_REVEALER (a->wifi_rev), FALSE);
+    gtk_revealer_set_reveal_child (GTK_REVEALER (a->bt_rev), TRUE);
+    bt_say (a, a->bt_busy ? "Connecting…" : "");
+    if (a->bt_conn && !a->bt_sig_id)
+        a->bt_sig_id = g_dbus_connection_signal_subscribe (a->bt_conn, "org.bluez", NULL, NULL, NULL, NULL,
+                                                           G_DBUS_SIGNAL_FLAGS_NONE, on_bt_signal, a, NULL);
+    bt_fetch (a);
+    if (!bt_powered (a)) on_bt_toggle (NULL, a);   /* opening the list means: I want Bluetooth */
+    bt_scan_start (a);
+    relayout_later (a);
+}
+
 static GtkWidget *
 round_button (const char *icon_name, const char *tip, GCallback cb, App *a, GtkWidget **img_out)
 {
@@ -1517,7 +1975,7 @@ make_tile (const char *icon_name, const char *title, GCallback on_main, GCallbac
         GtkWidget *arrow = gtk_button_new ();
         add_class (arrow, "sm-arrow");
         gtk_container_add (GTK_CONTAINER (arrow), icon ("go-next-symbolic", 16));
-        gtk_widget_set_tooltip_text (arrow, "Networks");
+        gtk_widget_set_tooltip_text (arrow, strcmp (title, "Bluetooth") ? "Networks" : "Devices");
         g_signal_connect (arrow, "clicked", on_arrow, a);
         gtk_box_pack_end (GTK_BOX (box), arrow, FALSE, FALSE, 0);
     }
@@ -1733,7 +2191,7 @@ build_popup (App *a)
     gtk_grid_set_row_spacing (GTK_GRID (grid), 10);
     gtk_grid_set_column_homogeneous (GTK_GRID (grid), TRUE);
     a->t_wifi = make_tile ("network-wireless-signal-excellent-symbolic", "Wi-Fi", G_CALLBACK (on_wifi_toggle), G_CALLBACK (on_wifi_arrow), a);
-    a->t_bt = make_tile ("bluetooth-active-symbolic", "Bluetooth", G_CALLBACK (on_bt_toggle), NULL, a);
+    a->t_bt = make_tile ("bluetooth-active-symbolic", "Bluetooth", G_CALLBACK (on_bt_toggle), G_CALLBACK (on_bt_arrow), a);
     a->t_dnd = make_tile ("notifications-disabled-symbolic", "Do Not Disturb", G_CALLBACK (on_dnd_toggle), NULL, a);
     a->t_air = make_tile ("airplane-mode-symbolic", "Airplane Mode", G_CALLBACK (on_air_toggle), NULL, a);
     gtk_grid_attach (GTK_GRID (grid), a->t_wifi, 0, 0, 1, 1);
@@ -1796,6 +2254,38 @@ build_popup (App *a)
     gtk_box_pack_start (GTK_BOX (wbox), more, FALSE, FALSE, 0);
     gtk_container_add (GTK_CONTAINER (a->wifi_rev), wbox);
     gtk_box_pack_start (GTK_BOX (panel), a->wifi_rev, FALSE, FALSE, 0);
+
+    /* Bluetooth list */
+    a->bt_rev = gtk_revealer_new ();
+    gtk_revealer_set_transition_type (GTK_REVEALER (a->bt_rev), GTK_REVEALER_TRANSITION_TYPE_SLIDE_DOWN);
+    GtkWidget *bbox = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
+    add_class (bbox, "sm-list");
+    head = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
+    ht = gtk_label_new ("Bluetooth Devices");
+    gtk_label_set_xalign (GTK_LABEL (ht), 0);
+    add_class (ht, "sm-list-title");
+    gtk_box_pack_start (GTK_BOX (head), ht, TRUE, TRUE, 0);
+    rs = gtk_button_new ();
+    gtk_container_add (GTK_CONTAINER (rs), icon ("view-refresh-symbolic", 16));
+    gtk_widget_set_tooltip_text (rs, "Search again");
+    g_signal_connect (rs, "clicked", G_CALLBACK (on_bt_rescan), a);
+    gtk_box_pack_end (GTK_BOX (head), rs, FALSE, FALSE, 0);
+    gtk_box_pack_start (GTK_BOX (bbox), head, FALSE, FALSE, 0);
+    sw = gtk_scrolled_window_new (NULL, NULL);
+    gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (sw), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_max_content_height (GTK_SCROLLED_WINDOW (sw), 250);
+    gtk_scrolled_window_set_propagate_natural_height (GTK_SCROLLED_WINDOW (sw), TRUE);
+    a->bt_list = gtk_box_new (GTK_ORIENTATION_VERTICAL, 1);
+    gtk_container_add (GTK_CONTAINER (sw), a->bt_list);
+    gtk_box_pack_start (GTK_BOX (bbox), sw, FALSE, FALSE, 0);
+    a->bt_status = gtk_label_new ("");
+    gtk_label_set_xalign (GTK_LABEL (a->bt_status), 0);
+    gtk_label_set_line_wrap (GTK_LABEL (a->bt_status), TRUE);
+    gtk_label_set_max_width_chars (GTK_LABEL (a->bt_status), 36);
+    add_class (a->bt_status, "sm-dim");
+    gtk_box_pack_start (GTK_BOX (bbox), a->bt_status, FALSE, FALSE, 4);
+    gtk_container_add (GTK_CONTAINER (a->bt_rev), bbox);
+    gtk_box_pack_start (GTK_BOX (panel), a->bt_rev, FALSE, FALSE, 0);
 
     gtk_widget_show_all (outer);
 }
@@ -1862,6 +2352,7 @@ popup_close (App *a)
     if (!a->popup || !gtk_widget_get_visible (a->popup)) return;
     if (a->grab_timer) { g_source_remove (a->grab_timer); a->grab_timer = 0; }
     gdk_seat_ungrab (gdk_display_get_default_seat (gtk_widget_get_display (a->popup)));
+    bt_list_stop (a);
     gtk_widget_hide (a->popup);
     gtk_widget_set_has_tooltip (a->button, TRUE);
     if (a->br_timer) { g_source_remove (a->br_timer); a->br_timer = 0; }
@@ -1924,6 +2415,8 @@ plugin_free (XfcePanelPlugin *plugin, App *a)
     if (a->bat) g_signal_handlers_disconnect_by_data (a->bat, a);
     if (a->bt) g_signal_handlers_disconnect_by_data (a->bt, a);
     if (a->bt_on_id) { g_source_remove (a->bt_on_id); a->bt_on_id = 0; }
+    bt_list_stop (a);
+    bt_agent_off (a);
     if (a->bt_sub) { g_dbus_connection_signal_unsubscribe (a->bt_conn, a->bt_sub); a->bt_sub = 0; }
     g_clear_object (&a->bt_conn);
     if (a->mode_mon) {
@@ -1974,6 +2467,7 @@ plugin_free (XfcePanelPlugin *plugin, App *a)
     g_clear_object (&a->pending_ap);
     g_clear_object (&a->bat);
     g_clear_object (&a->up);
+    g_clear_pointer (&a->bt_busy, g_free);
     g_clear_object (&a->bt);
 
     if (a->css) {

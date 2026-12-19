@@ -163,6 +163,13 @@ typedef struct _BlurScreen {
     float pos[BLUR_GAUSSIAN_RADIUS_MAX + 1];
     int	  numTexop;
 
+    /* lintasan horizontal (setengah resolusi) */
+    float hAmp[BLUR_GAUSSIAN_RADIUS_MAX + 1];
+    float hPos[BLUR_GAUSSIAN_RADIUS_MAX + 1];
+    int	  hNumTexop;
+    int	  halfWidth;
+    int	  halfHeight;
+
     CompTransform mvp;
 } BlurScreen;
 
@@ -208,39 +215,53 @@ typedef struct _BlurWindow {
 
 /* Gaussian sungguhan. Kernel asli (segitiga Pascal) pada radius 15 hanya
    menghasilkan sigma ~2,7 px. Di sini opsi gaussian_radius r (1..15) berarti
-   jangkauan 2r px dengan sigma 0,8r; dua texel bertetangga digabung jadi satu
-   sampel bilinear, jadi ada r pasang sampel per arah. */
+   sigma 0,8r dengan jangkauan ~2r px.
+
+   Lintasan horizontal digambar ke tekstur setengah resolusi. Pusat pikselnya
+   jatuh tepat di antara 2x2 texel sumber, jadi tiap sampel bilinear adalah
+   rata-rata 2x2 dan langkah 2 px tidak melewatkan texel. Lintasan vertikal
+   membaca tekstur setengah itu, dua texel per sampel. */
 static int
-blurCreateGaussianLinearKernel (int   radius,
-				float strength,
-				float *amp,
-				float *pos,
-				int   *optSize)
+blurCreateGaussianLinearKernel (BlurScreen *bs,
+				int	   radius,
+				float	   strength)
 {
     float sigma = MAX (0.8f * radius * strength, 0.5f);
-    float sum = 1.0f;
+    float k     = -1.0f / (2.0f * sigma * sigma);
+    float sum;
     int   i;
 
+    sum = 1.0f;
     for (i = 0; i < radius; i++)
     {
-	float o1 = 2 * i + 1, o2 = 2 * i + 2;
-	float w1 = expf (-(o1 * o1) / (2.0f * sigma * sigma));
-	float w2 = expf (-(o2 * o2) / (2.0f * sigma * sigma));
-
-	amp[i] = w1 + w2;
-	pos[i] = (amp[i] > 0.0f) ? (o1 * w1 + o2 * w2) / amp[i] : o1;
-	sum   += 2.0f * amp[i];
+	bs->hPos[i] = 2 * (i + 1);
+	bs->hAmp[i] = expf (bs->hPos[i] * bs->hPos[i] * k);
+	sum += 2.0f * bs->hAmp[i];
     }
-
     for (i = 0; i < radius; i++)
-	amp[i] /= sum;
+	bs->hAmp[i] /= sum;
+    bs->hPos[radius] = 0.0f;
+    bs->hAmp[radius] = 1.0f / sum;
+    bs->hNumTexop    = radius;
 
-    pos[radius] = 0.0f;
-    amp[radius] = 1.0f / sum;
+    sum = 1.0f;
+    bs->numTexop = (radius + 1) / 2;
+    for (i = 0; i < bs->numTexop; i++)
+    {
+	float o1 = 4 * i + 2, o2 = 4 * i + 4;
+	float w1 = expf (o1 * o1 * k), w2 = expf (o2 * o2 * k);
 
-    *optSize = radius;
+	bs->amp[i] = w1 + w2;
+	bs->pos[i] = (bs->amp[i] > 0.0f) ? (o1 * w1 + o2 * w2) / bs->amp[i] : o1;
+	sum += 2.0f * bs->amp[i];
+    }
+    for (i = 0; i < bs->numTexop; i++)
+	bs->amp[i] /= sum;
+    bs->pos[bs->numTexop] = 0.0f;
+    bs->amp[bs->numTexop] = 1.0f / sum;
 
-    return radius * 2;
+    /* sampel terjauh + tepi bilinear tekstur setengah */
+    return 4 * bs->numTexop + 2;
 }
 
 static void
@@ -259,9 +280,7 @@ blurUpdateFilterRadius (CompScreen *s)
 	radius = MIN (MAX (radius, 1), BLUR_GAUSSIAN_RADIUS_MAX);
 
 	bs->filterRadius =
-	    blurCreateGaussianLinearKernel (radius, strength,
-					    bs->amp, bs->pos,
-					    &bs->numTexop);
+	    blurCreateGaussianLinearKernel (bs, radius, strength);
     } break;
     case BLUR_FILTER_MIPMAP: {
 	float lod = bs->opt[BLUR_SCREEN_OPTION_MIPMAP_LOD].value.f;
@@ -1430,16 +1449,16 @@ loadFilterProgram (CompScreen *s, int numITC)
 		    "ATTRIB texcoord = fragment.texcoord[0];"
 		    "TEMP sum;");
 
-    if (bs->maxTemp - 1 > (bs->numTexop + (bs->numTexop - numITC)) * 2)
+    if (bs->maxTemp - 1 > (bs->hNumTexop + (bs->hNumTexop - numITC)) * 2)
     {
 	numIndirect   = 1;
-	numIndirectOp = bs->numTexop;
+	numIndirectOp = bs->hNumTexop;
     }
     else
     {
 	i = (bs->maxTemp - 1) / 4;
-	numIndirect = ceil ((float)bs->numTexop / (float)i);
-	numIndirectOp = ceil ((float)bs->numTexop / (float)numIndirect);
+	numIndirect = ceil ((float)bs->hNumTexop / (float)i);
+	numIndirectOp = ceil ((float)bs->hNumTexop / (float)numIndirect);
     }
 
     /* we need to define all coordinate temporaries if we have
@@ -1458,12 +1477,12 @@ loadFilterProgram (CompScreen *s, int numITC)
 
     str += sprintf (str,
 		    "MUL sum, sum, %f;",
-		    bs->amp[bs->numTexop]);
+		    bs->hAmp[bs->hNumTexop]);
 
     for (j = 0; j < numIndirect; j++)
     {
 	base = j * numIndirectOp;
-	end  = MIN ((j + 1) * numIndirectOp, bs->numTexop) - base;
+	end  = MIN ((j + 1) * numIndirectOp, bs->hNumTexop) - base;
 	
 	ITCbase = MAX (numITC - base, 0);
 
@@ -1471,8 +1490,8 @@ loadFilterProgram (CompScreen *s, int numITC)
 	    str += sprintf (str,
 			    "ADD coord_%d, texcoord, {%g, 0.0, 0.0, 0.0};"
 			    "SUB coord_%d, texcoord, {%g, 0.0, 0.0, 0.0};",
-			    i * 2, bs->pos[base + i] * bs->tx,
-			    (i * 2) + 1, bs->pos[base + i] * bs->tx);
+			    i * 2, bs->hPos[base + i] * bs->tx,
+			    (i * 2) + 1, bs->hPos[base + i] * bs->tx);
 
 	for (i = 0; i < ITCbase; i++)
 	    str += sprintf (str,
@@ -1491,7 +1510,7 @@ loadFilterProgram (CompScreen *s, int numITC)
 	for (i = 0; i < end * 2; i++)
 	    str += sprintf (str,
 			    "MAD sum, pix_%d, %f, sum;",
-			    i, bs->amp[base + (i / 2)]);
+			    i, bs->hAmp[base + (i / 2)]);
     }
 
     str += sprintf (str,
@@ -1544,7 +1563,7 @@ fboPrologue (CompScreen *s)
     glDisable (GL_CLIP_PLANE2);
     glDisable (GL_CLIP_PLANE3);
 
-    glViewport (0, 0, bs->width, bs->height);
+    glViewport (0, 0, bs->halfWidth, bs->halfHeight);
     glMatrixMode (GL_PROJECTION);
     glPushMatrix ();
     glLoadIdentity ();
@@ -1594,7 +1613,7 @@ fboUpdate (CompScreen *s,
 
     if (s->maxTextureUnits &&
 	bs->opt[BLUR_SCREEN_OPTION_INDEPENDENT_TEX].value.b)
-	iTC = MIN ((s->maxTextureUnits - 1) / 2, bs->numTexop);
+	iTC = MIN ((s->maxTextureUnits - 1) / 2, bs->hNumTexop);
 
     if (!bs->program)
 	if (!loadFilterProgram (s, iTC))
@@ -1621,10 +1640,10 @@ fboUpdate (CompScreen *s,
 	for (i = 0; i < iTC; i++)
 	{
 	    (*s->multiTexCoord2f) (GL_TEXTURE1_ARB + (i * 2),
-				   bs->tx * (pBox->x1 + bs->pos[i]),
+				   bs->tx * (pBox->x1 + bs->hPos[i]),
 				   bs->ty * y);
 	    (*s->multiTexCoord2f) (GL_TEXTURE1_ARB + (i * 2) + 1,
-				   bs->tx * (pBox->x1 - bs->pos[i]),
+				   bs->tx * (pBox->x1 - bs->hPos[i]),
 				   bs->ty * y);
 	}
 
@@ -1634,10 +1653,10 @@ fboUpdate (CompScreen *s,
 	for (i = 0; i < iTC; i++)
 	{
 	    (*s->multiTexCoord2f) (GL_TEXTURE1_ARB + (i * 2),
-				   bs->tx * (pBox->x2 + bs->pos[i]),
+				   bs->tx * (pBox->x2 + bs->hPos[i]),
 				   bs->ty * y);
 	    (*s->multiTexCoord2f) (GL_TEXTURE1_ARB + (i * 2) + 1,
-				   bs->tx * (pBox->x2 - bs->pos[i]),
+				   bs->tx * (pBox->x2 - bs->hPos[i]),
 				   bs->ty * y);
 	}
 
@@ -1649,10 +1668,10 @@ fboUpdate (CompScreen *s,
 	for (i = 0; i < iTC; i++)
 	{
 	    (*s->multiTexCoord2f) (GL_TEXTURE1_ARB + (i * 2),
-				   bs->tx * (pBox->x2 + bs->pos[i]),
+				   bs->tx * (pBox->x2 + bs->hPos[i]),
 				   bs->ty * y);
 	    (*s->multiTexCoord2f) (GL_TEXTURE1_ARB + (i * 2) + 1,
-				   bs->tx * (pBox->x2 - bs->pos[i]),
+				   bs->tx * (pBox->x2 - bs->hPos[i]),
 				   bs->ty * y);
 	}
 
@@ -1662,10 +1681,10 @@ fboUpdate (CompScreen *s,
 	for (i = 0; i < iTC; i++)
 	{
 	    (*s->multiTexCoord2f) (GL_TEXTURE1_ARB + (i * 2),
-				   bs->tx * (pBox->x1 + bs->pos[i]),
+				   bs->tx * (pBox->x1 + bs->hPos[i]),
 				   bs->ty * y);
 	    (*s->multiTexCoord2f) (GL_TEXTURE1_ARB + (i * 2) + 1,
-				   bs->tx * (pBox->x1 - bs->pos[i]),
+				   bs->tx * (pBox->x1 - bs->hPos[i]),
 				   bs->ty * y);
 	}
 
@@ -1942,6 +1961,8 @@ blurUpdateDstTexture (CompWindow	  *w,
 
 	bs->width  = s->width;
 	bs->height = s->height;
+	bs->halfWidth  = (bs->width + 1) / 2;
+	bs->halfHeight = (bs->height + 1) / 2;
 
 	if (s->textureNonPowerOfTwo ||
 	    (POWER_OF_TWO (bs->width) && POWER_OF_TWO (bs->height)))
@@ -1959,7 +1980,11 @@ blurUpdateDstTexture (CompWindow	  *w,
 
 	if (filter == BLUR_FILTER_GAUSSIAN)
 	{
-	    if (s->fbo && !bs->fbo)
+	    if (bs->target != GL_TEXTURE_2D)
+		compLogMessage ("blur", CompLogLevelError,
+				"GL_ARB_texture_non_power_of_two is required");
+
+	    if (bs->target == GL_TEXTURE_2D && s->fbo && !bs->fbo)
 		(*s->genFramebuffers) (1, &bs->fbo);
 
 	    if (!bs->fbo)
@@ -1979,8 +2004,8 @@ blurUpdateDstTexture (CompWindow	  *w,
 	    glBindTexture (bs->target, bs->texture[i]);
 
 	    glTexImage2D (bs->target, 0, GL_RGB,
-			  bs->width,
-			  bs->height,
+			  i ? bs->halfWidth : bs->width,
+			  i ? bs->halfHeight : bs->height,
 			  0, GL_BGRA,
 
 #if IMAGE_BYTE_ORDER == MSBFirst
@@ -2020,8 +2045,9 @@ blurUpdateDstTexture (CompWindow	  *w,
 	    glTexParameteri (bs->target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 	    glTexParameteri (bs->target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
-	    glCopyTexSubImage2D (bs->target, 0, 0, 0, 0, 0,
-				 bs->width, bs->height);
+	    if (!i)
+		glCopyTexSubImage2D (bs->target, 0, 0, 0, 0, 0,
+				     bs->width, bs->height);
 	}
     }
     else
