@@ -681,7 +681,8 @@ blurWindowUpdate (CompWindow *w,
 				 XA_INTEGER, &actual, &format,
 				 &n, &left, &propData);
 
-    if (result == Success && propData)
+    if (result == Success && propData &&
+	actual == XA_INTEGER && format == 32)
     {
 	bw->propSet[state] = TRUE;
 
@@ -718,6 +719,10 @@ blurWindowUpdate (CompWindow *w,
     }
     else
     {
+	/* properti dengan tipe/format salah dianggap tidak ada */
+	if (result == Success && propData)
+	    XFree (propData);
+
 	bw->propSet[state] = FALSE;
     }
 
