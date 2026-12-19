@@ -48,7 +48,7 @@ typedef struct {
     int bt_tries;
     GtkWidget *bt_rev, *bt_list, *bt_status;
     guint bt_sig_id, bt_refresh_id, bt_scan_id, bt_agent_id;
-    gboolean bt_scanning, bt_want_scan;
+    gboolean bt_scanning, bt_want_scan, bt_auditing, bt_audit_again;
     char *bt_busy;                    /* device being paired / connected */
     GtkWidget *t_wifi, *t_bt, *t_dnd, *t_air, *t_mode;
     GtkWidget *wifi_rev, *net_list, *net_status, *pw_box, *user_entry, *pw_entry;
@@ -1958,6 +1958,8 @@ bt_audited (GObject *src, GAsyncResult *res, gpointer ud)
         g_variant_iter_free (objs);
     }
     if (v) g_variant_unref (v);
+    a->bt_auditing = FALSE;
+    if (a->bt_audit_again && !a->dead) { a->bt_audit_again = FALSE; bt_audit (a); }
     app_unref (a);
 }
 
@@ -1965,6 +1967,8 @@ static void
 bt_audit (App *a)
 {
     if (!a->bt_conn) return;
+    if (a->bt_auditing) { a->bt_audit_again = TRUE; return; }      /* one at a time, none lost */
+    a->bt_auditing = TRUE;
     app_ref (a);
     bt_call (a, "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", NULL, 5000, bt_audited, a);
 }
