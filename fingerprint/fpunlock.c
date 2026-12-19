@@ -47,6 +47,7 @@
 static GDBusConnection *sess, *sys;
 static const char *user;
 static char *dev_path;          /* claimed device, NULL when not claimed      */
+static char *dev_owner;         /* the very fprintd process we talk to        */
 static gboolean locked;         /* screensaver active                         */
 static gboolean verifying;
 static gboolean sleeping;       /* between PrepareForSleep true and false    */
@@ -72,8 +73,15 @@ static void logm(const char *fmt, ...)
 static GVariant *call_sys(const char *path, const char *iface, const char *method,
                           GVariant *args, const GVariantType *ret, GError **err)
 {
-    return g_dbus_connection_call_sync(sys, FP_BUS, path, iface, method, args, ret,
+    return g_dbus_connection_call_sync(sys, dev_owner ? dev_owner : FP_BUS, path, iface, method, args, ret,
                                        G_DBUS_CALL_FLAGS_NONE, 5000, NULL, err);
+}
+
+static void forget_device(void)
+{
+    g_clear_pointer(&dev_path, g_free);
+    g_clear_pointer(&dev_owner, g_free);
+    verifying = FALSE;
 }
 
 static void unlock_screen(void)
@@ -159,10 +167,26 @@ static gboolean start_verify(gpointer d)
         g_variant_get(r, "(o)", &dev_path);
         g_variant_unref(r);
 
+        /* From here on address this fprintd process only, not whoever has the name. */
+        r = g_dbus_connection_call_sync(sys, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                        "org.freedesktop.DBus", "GetNameOwner",
+                                        g_variant_new("(s)", FP_BUS), G_VARIANT_TYPE("(s)"),
+                                        G_DBUS_CALL_FLAGS_NONE, 2000, NULL, &e);
+        if (!r) {
+            forget_device();
+            goto fail;
+        }
+        g_variant_get(r, "(s)", &dev_owner);
+        g_variant_unref(r);
+
         r = call_sys(dev_path, FP_DEV_IF, "Claim", g_variant_new("(s)", user), NULL, &e);
         if (!r) {
-            g_free(dev_path);
-            dev_path = NULL;
+            /* Should the claim be a forgotten one of our own, give it back; fprintd
+             * refuses this when somebody else holds the reader. */
+            GVariant *x = call_sys(dev_path, FP_DEV_IF, "Release", NULL, NULL, NULL);
+            if (x)
+                g_variant_unref(x);
+            forget_device();
             goto fail;
         }
         g_variant_unref(r);
@@ -215,8 +239,7 @@ static void stop_verify(void)
     r = call_sys(dev_path, FP_DEV_IF, "Release", NULL, NULL, NULL);
     if (r)
         g_variant_unref(r);
-    g_free(dev_path);
-    dev_path = NULL;
+    forget_device();
 }
 
 static void set_locked(gboolean on)
@@ -259,12 +282,15 @@ static void on_fp_owner(GDBusConnection *c, const char *sender, const char *path
     g_variant_get(p, "(&s&s&s)", &name, &old, &new_);
     if (strcmp(name, FP_BUS) != 0)
         return;
-    logm("fprintd owner changed");
-    g_free(dev_path);
-    dev_path = NULL;
-    verifying = FALSE;
+    /* This signal can be old news: the blocking calls above may already have claimed the
+     * reader from the new process by the time it is delivered. Only the exit of the
+     * process we really use matters. */
+    if (dev_path && g_strcmp0(old, dev_owner) != 0)
+        return;
+    logm("fprintd %s", *new_ ? "started" : "gone");
+    forget_device();
     if (locked && *new_)
-        schedule_start(RETRY_MS);
+        schedule_start(200);
 }
 
 /* Leave the reader alone while the system goes to sleep: a call now would start a
