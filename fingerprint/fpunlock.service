@@ -1,0 +1,13 @@
+[Unit]
+Description=Fingerprint unlock for xfce4-screensaver (parallel with password)
+After=dbus.service
+
+[Service]
+ExecStart=/usr/local/bin/fpunlock
+Restart=on-failure
+RestartSec=3
+Nice=5
+MemoryMax=32M
+
+[Install]
+WantedBy=default.target

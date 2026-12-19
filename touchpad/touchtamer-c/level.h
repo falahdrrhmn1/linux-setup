@@ -13,6 +13,8 @@ void level_add(Level *l, int target, double pct);
 void level_flush(Level *l, bool force);
 /* Current level in percent (volume may exceed 100); muted only for volume. */
 int level_get(Level *l, int target, bool *muted);
+/* Set a level directly; volume with pct < 0 toggles mute. */
+void level_set(Level *l, int target, int pct);
 void level_free(Level *l);
 
 #endif

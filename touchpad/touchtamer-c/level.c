@@ -116,11 +116,8 @@ static bool set_brightness(Level *l, int pct)
     if (!l->backlight_dir[0] || l->max_brightness <= 0)
         return false;
 
-    int clamped = pct;
-    if (clamped < 5)
-        clamped = 5;
-    if (clamped > 100)
-        clamped = 100;
+    /* 0 really is off, like the Fn keys: those and the gesture bring it back */
+    int clamped = pct < 0 ? 0 : pct > 100 ? 100 : pct;
     long value = lround(clamped * l->max_brightness / 100.0);
 
     if (!l->sysbus_tried) {
@@ -133,16 +130,12 @@ static bool set_brightness(Level *l, int pct)
     if (l->sysbus) {
         GVariant *params = g_variant_new("(ssu)", "backlight", l->backlight_name,
                                          (guint32)value);
-        GError *err = NULL;
-        GVariant *reply = g_dbus_connection_call_sync(
+        /* no reply needed: waiting here would make dragging stutter */
+        g_dbus_connection_call(
             l->sysbus, "org.freedesktop.login1",
             "/org/freedesktop/login1/session/auto",
             "org.freedesktop.login1.Session", "SetBrightness", params, NULL,
-            G_DBUS_CALL_FLAGS_NONE, 2000, NULL, &err);
-        if (reply)
-            g_variant_unref(reply);
-        if (err)
-            g_error_free(err);
+            G_DBUS_CALL_FLAGS_NONE, 2000, NULL, NULL, NULL);
     }
     return true;
 }
@@ -258,6 +251,12 @@ static int read_volume(Level *l)
     return 50;
 }
 
+static void op_done(pa_operation *o)
+{
+    if (o)
+        pa_operation_unref(o);
+}
+
 static bool set_volume(Level *l, int pct)
 {
     if (l->pctx && l->pulse_ready && l->default_sink[0]) {
@@ -270,8 +269,14 @@ static bool set_volume(Level *l, int pct)
         pa_volume_t v = (pa_volume_t)((double)pct *
                                       (double)PA_VOLUME_NORM / 100.0);
         pa_cvolume_set(&cv, ch, v);
-        pa_context_set_sink_volume_by_name(l->pctx, l->default_sink, &cv, NULL,
-                                           NULL);
+        op_done(pa_context_set_sink_volume_by_name(l->pctx, l->default_sink, &cv, NULL,
+                                           NULL));
+        l->cached_vol = pct;
+        if (l->muted && pct > 0) {        /* turning it up means: I want sound */
+            op_done(pa_context_set_sink_mute_by_name(l->pctx, l->default_sink, 0,
+                                                     NULL, NULL));
+            l->muted = false;
+        }
     }
     return true;
 }
@@ -297,6 +302,19 @@ int level_get(Level *l, int target, bool *muted)
 {
     *muted = target == 2 && l->muted;
     return target == 1 ? read_brightness(l) : read_volume(l);
+}
+
+void level_set(Level *l, int target, int pct)
+{
+    if (target == 1)
+        set_brightness(l, pct);
+    else if (pct >= 0)
+        set_volume(l, pct);
+    else if (l->pctx && l->pulse_ready && l->default_sink[0]) {
+        l->muted = !l->muted;
+        op_done(pa_context_set_sink_mute_by_name(l->pctx, l->default_sink, l->muted,
+                                                 NULL, NULL));
+    }
 }
 
 static int read_level(Level *l, int target)

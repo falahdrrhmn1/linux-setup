@@ -26,7 +26,7 @@ void config_defaults(Config *cfg)
     cfg->move_speed_pct = 150;
     cfg->size_hotkeys = 1;
     cfg->width_hotkeys = 1;
-    cfg->hide_after_ms = 850;
+    cfg->hide_after_ms = 1800;   /* long enough to reach the slider */
     cfg->alpha = 245;
     cfg->suppress_scroll = 1;
     cfg->numpad = 1;

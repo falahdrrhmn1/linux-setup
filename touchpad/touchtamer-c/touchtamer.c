@@ -447,6 +447,18 @@ static gboolean key_tick_cb(gpointer data)
     return G_SOURCE_REMOVE;
 }
 
+/* Slider on the level panel moved with the pointer. */
+static void on_level_pointer(int target, int pct, void *user)
+{
+    App *a = user;
+    bool muted;
+    if (a->stopping)
+        return;
+    level_set(a->level, target, pct);
+    int now = level_get(a->level, target, &muted);
+    hud_show(a->hud, target, pct < 0 ? now : pct, muted);
+}
+
 static void on_level_key(int target, bool down, void *user)
 {
     App *a = user;
@@ -572,7 +584,7 @@ static int run_daemon(void)
     a->root = DefaultRootWindow(a->dpy);
 
     a->loop = g_main_loop_new(NULL, FALSE);
-    a->hud = hud_new(&a->cfg, on_level_key, a);
+    a->hud = hud_new(&a->cfg, on_level_key, on_level_pointer, a);
     a->level = level_new(&a->cfg, on_level_change, a);
 
     mover_init(&a->mover, a->dpy);

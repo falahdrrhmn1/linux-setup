@@ -7,9 +7,9 @@
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include <X11/cursorfont.h>
 #include <X11/extensions/XInput2.h>
 #include <X11/extensions/Xrandr.h>
-#include <X11/extensions/shape.h>
 #include <cairo/cairo-xlib.h>
 #include <glib-unix.h>
 #include <glib.h>
@@ -21,11 +21,15 @@
 #define W 280
 #define H 56
 #define RADIUS 18.0
+#define BAR_X 54
+#define BAR_W 160
+#define ICON_W 46          /* speaker click area */
 #define DOCK_CLEARANCE 74   /* same as the number panel */
 
 struct Hud {
     const Config *cfg;
     HudKeyCallback cb;
+    HudSetCallback set;
     void *user;
     Display *dpy;
     Window win;
@@ -37,6 +41,8 @@ struct Hud {
     int lift, x, y;
     int target, pct;
     bool muted;
+    bool drag;
+    Cursor hand;
 };
 
 static void rounded(cairo_t *cr, double x, double y, double w, double h, double r)
@@ -110,7 +116,7 @@ static void draw(Hud *h)
     else
         icon_speaker(cr, 30, cy, h->pct, h->muted);
 
-    const double bx = 54, bw = 160, bh = 6;
+    const double bx = BAR_X, bw = BAR_W, bh = 6;
     rounded(cr, bx, cy - bh / 2, bw, bh, bh / 2);
     cairo_set_source_rgba(cr, 1, 1, 1, 0.20);
     cairo_fill(cr);
@@ -123,6 +129,9 @@ static void draw(Hud *h)
             cairo_set_source_rgba(cr, 0.31, 0.63, 1.0, 1.0);
         cairo_fill(cr);
     }
+    cairo_arc(cr, bx + f, cy, h->drag ? 8 : 6.5, 0, 2 * M_PI);   /* handle: it can be dragged */
+    cairo_set_source_rgba(cr, 1, 1, 1, off ? 0.70 : 1.0);
+    cairo_fill(cr);
 
     char t[16];
     snprintf(t, sizeof(t), "%d%%", h->pct);
@@ -171,6 +180,14 @@ static gboolean hide_cb(gpointer data)
     return G_SOURCE_REMOVE;
 }
 
+/* (Re)start the hide timer; never while the handle is held. */
+static void arm_hide(Hud *h)
+{
+    if (h->timeout)
+        g_source_remove(h->timeout);
+    h->timeout = h->drag ? 0 : g_timeout_add((guint)h->cfg->hide_after_ms, hide_cb, h);
+}
+
 void hud_show(Hud *h, int target, int pct, bool muted)
 {
     if (!h || !h->win)
@@ -186,14 +203,12 @@ void hud_show(Hud *h, int target, int pct, bool muted)
     }
     if (!same)
         draw(h);
-    if (h->timeout)
-        g_source_remove(h->timeout);
-    h->timeout = g_timeout_add((guint)h->cfg->hide_after_ms, hide_cb, h);
+    arm_hide(h);
 }
 
 void hud_set_lift(Hud *h, int px)
 {
-    if (!h || !h->win || h->lift == px)
+    if (!h || !h->win || h->drag || h->lift == px)
         return;
     h->lift = px;
     if (h->shown) {
@@ -217,6 +232,50 @@ static int key_target(Hud *h, int code)
     }
 }
 
+static void pointer_set(Hud *h, int x)
+{
+    int pct = (int)lround(tt_clampd((x - BAR_X) * 100.0 / BAR_W, 0.0, 100.0));
+    if (h->set && (pct != h->pct || h->muted))
+        h->set(h->target, pct, h->user);
+}
+
+static void pointer_event(Hud *h, XEvent *ev)
+{
+    if (!h->shown)
+        return;
+    switch (ev->type) {
+    case ButtonPress:
+        if (ev->xbutton.button == Button1) {
+            if (ev->xbutton.x < ICON_W) {
+                if (h->set && h->target == HUD_VOLUME)
+                    h->set(h->target, -1, h->user);
+                break;
+            }
+            h->drag = true;
+            draw(h);
+            pointer_set(h, ev->xbutton.x);
+        } else if (ev->xbutton.button == Button4 || ev->xbutton.button == Button5) {
+            int pct = h->pct + (ev->xbutton.button == Button4 ? 1 : -1);   /* fine steps */
+            if (h->set && pct >= 0 && pct <= 100)
+                h->set(h->target, pct, h->user);
+        }
+        break;
+    case MotionNotify:
+        while (XCheckTypedWindowEvent(h->dpy, h->win, MotionNotify, ev))
+            ;                             /* only the newest position matters */
+        if (h->drag)
+            pointer_set(h, ev->xmotion.x);
+        break;
+    case ButtonRelease:
+        if (ev->xbutton.button == Button1 && h->drag) {
+            h->drag = false;
+            draw(h);
+        }
+        break;
+    }
+    arm_hide(h);                          /* stay while the pointer is busy here */
+}
+
 static gboolean x_cb(gint fd, GIOCondition cond, gpointer data)
 {
     (void)fd;
@@ -230,6 +289,8 @@ static gboolean x_cb(gint fd, GIOCondition cond, gpointer data)
         XNextEvent(h->dpy, &ev);
         if (ev.type == Expose && ev.xexpose.count == 0 && h->shown) {
             draw(h);
+        } else if (ev.type == ButtonPress || ev.type == ButtonRelease || ev.type == MotionNotify) {
+            pointer_event(h, &ev);
         } else if (ev.type == MappingNotify) {
             XRefreshKeyboardMapping(&ev.xmapping);
         } else if (ev.type == GenericEvent && ev.xcookie.extension == h->xi_op &&
@@ -244,13 +305,14 @@ static gboolean x_cb(gint fd, GIOCondition cond, gpointer data)
     return G_SOURCE_CONTINUE;
 }
 
-Hud *hud_new(const Config *cfg, HudKeyCallback cb, void *user)
+Hud *hud_new(const Config *cfg, HudKeyCallback cb, HudSetCallback set, void *user)
 {
     Hud *h = calloc(1, sizeof(*h));
     if (!h)
         return NULL;
     h->cfg = cfg;
     h->cb = cb;
+    h->set = set;
     h->user = user;
     h->dpy = XOpenDisplay(NULL);
     if (!h->dpy)
@@ -265,17 +327,17 @@ Hud *hud_new(const Config *cfg, HudKeyCallback cb, void *user)
         memset(&at, 0, sizeof(at));
         at.override_redirect = True;
         at.colormap = h->cmap;
-        at.event_mask = ExposureMask;
+        at.event_mask = ExposureMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask;
+        at.cursor = h->hand = XCreateFontCursor(h->dpy, XC_hand2);
         h->win = XCreateWindow(h->dpy, root, 0, 0, W, H, 0, 32, InputOutput, vi.visual,
                                CWOverrideRedirect | CWColormap | CWBackPixel | CWBorderPixel |
-                                   CWEventMask, &at);
+                                   CWEventMask | CWCursor, &at);
         XStoreName(h->dpy, h->win, "touchtamer-osd");
         XClassHint ch = {"touchtamer-osd", "TouchTamer"};
         XSetClassHint(h->dpy, h->win, &ch);
         Atom dock = XInternAtom(h->dpy, "_NET_WM_WINDOW_TYPE_DOCK", False);
         XChangeProperty(h->dpy, h->win, XInternAtom(h->dpy, "_NET_WM_WINDOW_TYPE", False),
                         XA_ATOM, 32, PropModeReplace, (unsigned char *)&dock, 1);
-        XShapeCombineRectangles(h->dpy, h->win, ShapeInput, 0, 0, NULL, 0, ShapeSet, 0);
         glass_set_blur(h->dpy, h->win, W, H, (int)RADIUS);
         h->surf = cairo_xlib_surface_create(h->dpy, h->win, vi.visual, W, H);
     }

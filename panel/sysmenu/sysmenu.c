@@ -680,7 +680,7 @@ backlight_apply (gpointer ud)
     a->br_apply_id = 0;
     GDBusConnection *sys = g_bus_get_sync (G_BUS_TYPE_SYSTEM, NULL, NULL);
     if (!sys) return G_SOURCE_REMOVE;
-    guint32 raw = (guint32) MAX (1, (long) a->bl_max * MAX (a->br_pending, 3) / 100);
+    guint32 raw = (guint32) ((long) a->bl_max * CLAMP (a->br_pending, 0, 100) / 100);
     g_dbus_connection_call (sys, "org.freedesktop.login1", "/org/freedesktop/login1/session/auto",
                             "org.freedesktop.login1.Session", "SetBrightness",
                             g_variant_new ("(ssu)", "backlight", a->bl_name, raw),
@@ -2468,7 +2468,7 @@ build_popup (App *a)
     GtkWidget *bb = round_button ("display-brightness-symbolic", "Brightness", NULL, a, NULL);
     gtk_widget_set_sensitive (bb, FALSE);
     gtk_box_pack_start (GTK_BOX (a->br_row), bb, FALSE, FALSE, 0);
-    a->br_scale = gtk_scale_new_with_range (GTK_ORIENTATION_HORIZONTAL, 3, 100, 1);
+    a->br_scale = gtk_scale_new_with_range (GTK_ORIENTATION_HORIZONTAL, 0, 100, 1);
     gtk_scale_set_draw_value (GTK_SCALE (a->br_scale), FALSE);
     g_signal_connect (a->br_scale, "value-changed", G_CALLBACK (on_brightness), a);
     gtk_box_pack_start (GTK_BOX (a->br_row), a->br_scale, TRUE, TRUE, 0);

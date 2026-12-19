@@ -1,0 +1,19 @@
+#!/bin/sh
+# debian-fingerprint-easy: restart the fingerprint stack until fprintd really offers
+# a reader. After suspend fprintd may be running without any device: it was started
+# while the system was going to sleep and gave up on the sensor for good.
+ready() {
+  busctl --timeout=15 call net.reactivated.Fprint /net/reactivated/Fprint/Manager \
+    net.reactivated.Fprint.Manager GetDefaultDevice >/dev/null 2>&1
+}
+for try in 1 2 3; do
+  /usr/local/sbin/fpm-reset
+  n=0
+  while [ $n -lt 16 ]; do
+    ready && { logger -t fpm-ensure "reader ready (try $try)"; exit 0; }
+    n=$((n + 1))
+    sleep 0.5
+  done
+done
+logger -t fpm-ensure "no reader after $try tries"
+exit 1

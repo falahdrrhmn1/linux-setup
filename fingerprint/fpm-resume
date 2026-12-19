@@ -1,0 +1,6 @@
+#!/bin/sh
+# debian-fingerprint-easy: bring the fingerprint reader back after suspend/hibernate.
+# It must run in its own unit: anything left in the background here is killed as soon
+# as systemd-suspend.service finishes.
+[ "$1" = post ] && systemd-run --no-block --collect --quiet --unit=fpm-ensure /usr/local/sbin/fpm-ensure
+exit 0
