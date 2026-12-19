@@ -76,6 +76,8 @@ Setelah selesai, semua fitur langsung aktif dan otomatis jalan setiap login/rest
   tidak menerima pinch.
 - **Folder selalu di Nemo**: `file-manager/install.sh` memasang `fm1-nemo`, penjaga nama D-Bus
   `org.freedesktop.FileManager1` supaya folder tidak terbuka di Thunar. Thunar tetap dipakai untuk ikon aplikasi.
+- **Blur lebih kuat**: `compiz/blur` adalah plugin `blur` compiz 0.8.18 dengan Gaussian sungguhan (sigma 12 px, bawaan ±2,7 px).
+  Pasang: `make -C compiz/blur install`, lalu login ulang. Batal: `make -C compiz/blur uninstall`.
 - **Mode daya**: `mode-daya penuh|hemat|ganti|status` (TLP). Penuh = tanpa batas, hemat = hemat baterai;
   charger dicabut → hemat, dicolok → penuh, pilihan manual berlaku di antaranya. Pasang: `system/mode-daya` → `/usr/local/bin/` (755),
   `system/96-ac-performa.conf` → `/etc/tlp.d/`, `system/mode-daya-charger.service` →
