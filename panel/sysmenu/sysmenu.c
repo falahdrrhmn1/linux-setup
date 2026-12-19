@@ -21,6 +21,7 @@
 #include <xfconf/xfconf.h>
 #include <NetworkManager.h>
 #include <upower.h>
+#include <glib/gstdio.h>
 #include <pulse/pulseaudio.h>
 #include <pulse/glib-mainloop.h>
 #define WNCK_I_KNOW_THIS_IS_UNSTABLE
@@ -1670,7 +1671,7 @@ bt_op_end (BtOp *op, const char *msg)
     if (!a->dead) {
         bt_agent_off (a);
         g_clear_pointer (&a->bt_busy, g_free);
-        bt_say (a, msg);
+        if (msg) bt_say (a, msg);
         if (bt_list_open (a)) bt_fetch (a);
     }
     app_unref (a);
@@ -1766,11 +1767,29 @@ bt_allow (const char *path, gboolean on)
     }
     if (on) g_string_append_printf (out, "%s\n", id + 1);
     g_mkdir_with_parents (dir, 0700);
-    g_file_set_contents (f, out->str, -1, NULL);
+    /* a revocation that cannot be written must not leave the old approval in force */
+    if (!g_file_set_contents (f, out->str, -1, NULL) && !on && g_remove (f) != 0)
+        g_warning ("sysmenu: cannot revoke Bluetooth input approval in %s", f);
     g_string_free (out, TRUE);
     g_free (txt);
     g_free (dir);
     g_free (f);
+}
+
+/* LE keyboards need no "trusted" mark to type and come back by themselves while they
+ * are bonded, so an unapproved one loses its bond. */
+static gboolean
+bt_is_le_hid (const char *uuid)
+{
+    return !g_ascii_strncasecmp (uuid, "00001812-", 9);
+}
+
+static void
+bt_remove (App *a, const char *path)
+{
+    bt_allow (path, FALSE);
+    bt_cut_off (a, path);
+    bt_call (a, "/org/bluez/hci0", "org.bluez.Adapter1", "RemoveDevice", g_variant_new ("(o)", path), -1, NULL, NULL);
 }
 
 static void
@@ -1796,18 +1815,21 @@ bt_checked (GObject *src, GAsyncResult *res, gpointer ud)
     if (a->dead || !v) {
         if (v) g_variant_unref (v);
         if (!a->dead && op->done && !op->input) bt_cut_off (a, op->path);     /* could not be checked */
-        bt_op_end (op, a->dead ? "" : "Couldn't connect. Is the device on and nearby?");
+        /* removed by the guard meanwhile: keep its explanation */
+        gboolean told = !a->dead && a->bt_status &&
+                        g_str_has_prefix (gtk_label_get_text (GTK_LABEL (a->bt_status)), "Disconnected:");
+        bt_op_end (op, told ? NULL : "Couldn't connect. Is the device on and nearby?");
         return;
     }
     GVariant *d = g_variant_get_child_value (v, 0);
-    gboolean hid = FALSE, any = FALSE, resolved = FALSE, trusted = FALSE;
+    gboolean hid = FALSE, le = FALSE, any = FALSE, resolved = FALSE, trusted = FALSE;
     const char *ic = NULL, *u;
     GVariantIter *it = NULL;
     g_variant_lookup (d, "ServicesResolved", "b", &resolved);
     g_variant_lookup (d, "Trusted", "b", &trusted);
     g_variant_lookup (d, "Icon", "&s", &ic);
     if (g_variant_lookup (d, "UUIDs", "as", &it)) {
-        while (g_variant_iter_next (it, "&s", &u)) { any = TRUE; hid |= bt_is_hid (u); }
+        while (g_variant_iter_next (it, "&s", &u)) { any = TRUE; hid |= bt_is_hid (u); le |= bt_is_le_hid (u); }
         g_variant_iter_free (it);
     }
     gboolean input = op->input && ic && g_str_has_prefix (ic, "input-");
@@ -1821,6 +1843,12 @@ bt_checked (GObject *src, GAsyncResult *res, gpointer ud)
         return;
     }
     op->wait = FALSE;
+    if (fake) bt_allow (op->path, FALSE);
+    if (fake && le) {
+        bt_remove (a, op->path);
+        bt_op_end (op, "Removed: this device also claims to be a keyboard");
+        return;
+    }
     if (op->done) {
         const char *msg = "";
         if (fake) {
@@ -1848,7 +1876,6 @@ bt_checked (GObject *src, GAsyncResult *res, gpointer ud)
     /* the list is complete right after pairing; later, "trusted" records that it was checked */
     gboolean known = any && (op->pairing ? resolved : trusted);
     op->full = !fake && (known || input);
-    if (input) bt_allow (op->path, TRUE);
     if (op->full)
         bt_call (a, op->path, "org.bluez.Device1", "Connect", NULL, 40000, bt_connected, op);
     else
@@ -1869,17 +1896,21 @@ bt_check (BtOp *op)
 static void
 bt_guard_one (App *a, const char *path, GVariant *d)
 {
-    gboolean trusted = FALSE, hid = FALSE;
+    gboolean trusted = FALSE, con = FALSE, paired = FALSE, hid = FALSE, le = FALSE;
     const char *u;
     GVariantIter *it = NULL;
     g_variant_lookup (d, "Trusted", "b", &trusted);
-    if (!trusted) return;                          /* cannot open input services */
+    g_variant_lookup (d, "Connected", "b", &con);
+    g_variant_lookup (d, "Paired", "b", &paired);
+    if (!paired && g_strcmp0 (path, a->bt_busy)) bt_allow (path, FALSE);    /* approval ends with the pairing */
     if (g_variant_lookup (d, "UUIDs", "as", &it)) {
-        while (g_variant_iter_next (it, "&s", &u)) hid |= bt_is_hid (u);
+        while (g_variant_iter_next (it, "&s", &u)) { hid |= bt_is_hid (u); le |= bt_is_le_hid (u); }
         g_variant_iter_free (it);
     }
     if (!hid || bt_allowed (path)) return;
-    bt_cut_off (a, path);
+    if (le && (trusted || con || paired)) bt_remove (a, path);
+    else if (trusted) bt_cut_off (a, path);
+    else return;      /* classic input needs "trusted" or our agent, which refuses it: audio may stay */
     bt_say (a, "Disconnected: a device also claimed to be a keyboard");
 }
 
@@ -1940,6 +1971,7 @@ bt_paired (GObject *src, GAsyncResult *res, gpointer ud)
     g_free (e);
     g_clear_error (&err);
     if (a->dead) { bt_op_end (op, ""); return; }
+    if (!ok) bt_allow (op->path, FALSE);
     if (!ok) { bt_op_end (op, "Pairing failed. Put the device in pairing mode and try again"); return; }
     bt_say (a, "Connecting…");
     op->wait = TRUE;
@@ -1961,6 +1993,7 @@ on_bt_device (GtkButton *b, App *a)
     app_ref (a);
     op->path = g_strdup (path);
     op->input = GPOINTER_TO_INT (g_object_get_data (G_OBJECT (b), "input"));   /* as the user saw it */
+    bt_allow (path, op->input);                    /* the latest click decides, old approvals do not linger */
     a->bt_busy = g_strdup (path);
     if (GPOINTER_TO_INT (g_object_get_data (G_OBJECT (b), "paired"))) {
         bt_say (a, "Connecting…");
