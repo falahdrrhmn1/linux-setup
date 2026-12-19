@@ -863,7 +863,7 @@ on_bt_added (GDBusConnection *c, const char *sender, const char *path, const cha
     const char *obj = NULL;
     g_variant_get_child (par, 0, "&o", &obj);
     if (!g_strcmp0 (obj, "/org/bluez/hci0")) bt_load (ud);
-    else if (obj && g_str_has_prefix (obj, "/org/bluez/hci0/dev_") && !strchr (obj + 20, '/')) bt_audit (ud);
+    else if (obj && g_str_has_prefix (obj, "/org/bluez/hci") && g_str_has_prefix (strrchr (obj, '/'), "/dev_")) bt_audit (ud);
 }
 
 static void
@@ -1784,12 +1784,36 @@ bt_is_le_hid (const char *uuid)
     return !g_ascii_strncasecmp (uuid, "00001812-", 9);
 }
 
+/* Could not be removed: block it, so it cannot connect at all. */
+static void
+bt_removed (GObject *src, GAsyncResult *res, gpointer ud)
+{
+    char *path = ud;
+    GVariant *v = g_dbus_connection_call_finish (G_DBUS_CONNECTION (src), res, NULL);
+    if (v) g_variant_unref (v);
+    else
+        g_dbus_connection_call (G_DBUS_CONNECTION (src), "org.bluez", path, "org.freedesktop.DBus.Properties", "Set",
+                                g_variant_new ("(ssv)", "org.bluez.Device1", "Blocked", g_variant_new_boolean (TRUE)),
+                                NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL, NULL);
+    g_free (path);
+}
+
+/* A device belongs to the adapter in its own path: not always hci0 (USB dongles). */
+static void
+bt_remove_device (App *a, const char *path, gboolean block_on_failure)
+{
+    char *adapter = g_path_get_dirname (path);
+    bt_call (a, adapter, "org.bluez.Adapter1", "RemoveDevice", g_variant_new ("(o)", path), -1,
+             block_on_failure ? bt_removed : NULL, block_on_failure ? g_strdup (path) : NULL);
+    g_free (adapter);
+}
+
 static void
 bt_remove (App *a, const char *path)
 {
     bt_allow (path, FALSE);
     bt_cut_off (a, path);
-    bt_call (a, "/org/bluez/hci0", "org.bluez.Adapter1", "RemoveDevice", g_variant_new ("(o)", path), -1, NULL, NULL);
+    bt_remove_device (a, path, TRUE);
 }
 
 static void
@@ -1846,7 +1870,7 @@ bt_checked (GObject *src, GAsyncResult *res, gpointer ud)
     if (fake) bt_allow (op->path, FALSE);
     if (fake && le) {
         bt_remove (a, op->path);
-        bt_op_end (op, "Removed: this device also claims to be a keyboard");
+        bt_op_end (op, "Refused: this device also claims to be a keyboard");
         return;
     }
     if (op->done) {
@@ -1896,12 +1920,14 @@ bt_check (BtOp *op)
 static void
 bt_guard_one (App *a, const char *path, GVariant *d)
 {
-    gboolean trusted = FALSE, con = FALSE, paired = FALSE, hid = FALSE, le = FALSE;
+    gboolean trusted = FALSE, con = FALSE, paired = FALSE, hid = FALSE, le = FALSE, blocked = FALSE;
     const char *u;
     GVariantIter *it = NULL;
     g_variant_lookup (d, "Trusted", "b", &trusted);
     g_variant_lookup (d, "Connected", "b", &con);
     g_variant_lookup (d, "Paired", "b", &paired);
+    g_variant_lookup (d, "Blocked", "b", &blocked);
+    if (blocked && !con) return;                   /* already dealt with */
     if (!paired && g_strcmp0 (path, a->bt_busy)) bt_allow (path, FALSE);    /* approval ends with the pairing */
     if (g_variant_lookup (d, "UUIDs", "as", &it)) {
         while (g_variant_iter_next (it, "&s", &u)) { hid |= bt_is_hid (u); le |= bt_is_le_hid (u); }
@@ -2010,9 +2036,9 @@ static void
 on_bt_forget (GtkButton *b, App *a)
 {
     if (!a->bt_conn || a->bt_busy) return;
-    bt_allow (g_object_get_data (G_OBJECT (b), "path"), FALSE);
-    bt_call (a, "/org/bluez/hci0", "org.bluez.Adapter1", "RemoveDevice",
-             g_variant_new ("(o)", g_object_get_data (G_OBJECT (b), "path")), -1, NULL, NULL);
+    const char *path = g_object_get_data (G_OBJECT (b), "path");
+    bt_allow (path, FALSE);
+    bt_remove_device (a, path, FALSE);
 }
 
 /* ---- list ---- */
