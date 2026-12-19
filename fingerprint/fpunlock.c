@@ -36,6 +36,14 @@
 #define START_DELAY_MS  400    /* let the lock dialog settle first           */
 #define SLOW_RETRY_MS   30000  /* after MAX_ERRORS: keep trying, but rarely   */
 
+/* Wrong fingers: the first FREE_MISSES are retried at once, after that the reader
+ * rests longer each time. Never a hard lock-out, and the password always works. */
+#define FREE_MISSES     5
+#ifndef MISS_DELAY_MS
+#define MISS_DELAY_MS   30000
+#endif
+#define MISS_DELAY_MAX  (MISS_DELAY_MS * 10)
+
 static GDBusConnection *sess, *sys;
 static const char *user;
 static char *dev_path;          /* claimed device, NULL when not claimed      */
@@ -44,6 +52,8 @@ static gboolean verifying;
 static gboolean sleeping;       /* between PrepareForSleep true and false    */
 static guint status_sub, retry_id;
 static int errors;
+static int misses;              /* wrong fingers since the last real unlock   */
+static gint64 rest_until;       /* monotonic us: no scan before this          */
 
 static void stop_verify(void);
 static void schedule_start(guint ms);
@@ -103,6 +113,19 @@ static void on_verify_status(GDBusConnection *c, const char *sender, const char 
     /* verify-no-match / verify-disconnected / verify-unknown-error:
      * restart the scan (fprintd ends the operation after each attempt). */
     if (strcmp(result, "verify-no-match") == 0) {
+        misses++;
+        if (misses >= FREE_MISSES) {
+            guint ms = MISS_DELAY_MS;
+            for (int i = FREE_MISSES; i < misses && ms < MISS_DELAY_MAX; i++)
+                ms *= 2;
+            ms = MIN(ms, (guint)MISS_DELAY_MAX);
+            rest_until = g_get_monotonic_time() + (gint64)ms * 1000;
+            logm("%d wrong fingers: reader rests for %u s", misses, ms / 1000);
+            stop_verify();
+            if (locked)
+                schedule_start(0);           /* waits until rest_until     */
+            return;
+        }
         /* keep the claim; just end this scan and start a new one */
         GVariant *r = call_sys(dev_path, FP_DEV_IF, "VerifyStop", NULL, NULL, NULL);
         if (r)
@@ -169,6 +192,10 @@ static void schedule_start(guint ms)
     retry_id = 0;
     if (sleeping)
         return;                          /* on_sleep() starts again         */
+    /* also holds after a wake-up or an fprintd restart */
+    gint64 rest = (rest_until - g_get_monotonic_time() + 999) / 1000;
+    if (rest > (gint64)ms)
+        ms = (guint)rest;
     retry_id = g_timeout_add(ms, start_verify, NULL);
 }
 
@@ -202,6 +229,8 @@ static void set_locked(gboolean on)
         errors = 0;
         schedule_start(START_DELAY_MS);
     } else {
+        misses = 0;                      /* only a real unlock clears these */
+        rest_until = 0;
         if (retry_id) {
             g_source_remove(retry_id);
             retry_id = 0;
